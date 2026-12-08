@@ -1,0 +1,75 @@
+{
+  "title": "B2B Website Contact, Tech Stack & MX/SPF/DMARC Enricher Input",
+  "description": "Provide a list of B2B domains or URLs to enrich. Each domain is billed once upon successful enrichment — never per crawled page.",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "domains": {
+      "title": "Domains or Website URLs",
+      "type": "array",
+      "description": "List of B2B company domains (e.g. stripe.com) or website URLs (e.g. https://linear.app) to enrich. Duplicates are automatically deduplicated before billing.",
+      "editor": "stringList",
+      "prefill": [
+        "stripe.com",
+        "linear.app",
+        "apify.com"
+      ],
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
+    },
+    "maxPagesPerDomain": {
+      "title": "Max Pages per Domain",
+      "type": "integer",
+      "description": "Maximum number of high-signal pages to inspect per domain (homepage + top contact/about/team/imprint/legal pages). Never crawls blog posts or pagination.",
+      "default": 5,
+      "minimum": 1,
+      "maximum": 8,
+      "editor": "number"
+    },
+    "verifyDnsAuth": {
+      "title": "Verify Live MX / SPF / DMARC & Email Provider",
+      "type": "boolean",
+      "description": "Perform live DNS MX, SPF, and DMARC lookups for each domain and discovered email domain, detect email provider (Google Workspace, Microsoft 365, Proton, Zoho, Fastmail, Mimecast, Proofpoint, Cloudflare, etc.), and classify emails (valid_mx, no_mx, disposable, role).",
+      "default": true,
+      "editor": "checkbox"
+    },
+    "detectTechStack": {
+      "title": "Detect B2B Tech Stack (90+ Signatures)",
+      "type": "boolean",
+      "description": "Detect CRM, support chat, analytics, CMS/frameworks, payment processors, auth, and CDN/cloud infrastructure from HTML, scripts, and HTTP headers.",
+      "default": true,
+      "editor": "checkbox"
+    },
+    "checkAiReadiness": {
+      "title": "Check AI / GEO Readiness (llms.txt, robots.txt, sitemap.xml)",
+      "type": "boolean",
+      "description": "Inspect /llms.txt, /robots.txt (including GPTBot, ClaudeBot, PerplexityBot directives), and sitemap presence for each domain.",
+      "default": true,
+      "editor": "checkbox"
+    },
+    "maxConcurrency": {
+      "title": "Max Concurrent Domains",
+      "type": "integer",
+      "description": "Maximum number of domains to enrich in parallel.",
+      "default": 6,
+      "minimum": 1,
+      "maximum": 20,
+      "editor": "number"
+    },
+    "requestTimeoutMs": {
+      "title": "HTTP Request Timeout (ms)",
+      "type": "integer",
+      "description": "Maximum timeout per HTTP request in milliseconds.",
+      "default": 12000,
+      "minimum": 3000,
+      "maximum": 30000,
+      "editor": "number",
+      "unit": "ms"
+    }
+  },
+  "required": [
+    "domains"
+  ]
+}

@@ -1,0 +1,8 @@
+node_modules
+storage
+.git
+.env
+.env.*
+test
+*.log
+.DS_Store

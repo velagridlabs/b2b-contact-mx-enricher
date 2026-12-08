@@ -1,0 +1,122 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "type": "object",
+    "properties": {
+      "input": { "type": "string" },
+      "domain": { "type": "string" },
+      "finalUrl": { "type": ["string", "null"] },
+      "status": { "type": "string" },
+      "errorCode": { "type": ["string", "null"] },
+      "httpStatus": { "type": ["integer", "null"] },
+      "title": { "type": ["string", "null"] },
+      "description": { "type": ["string", "null"] },
+      "language": { "type": ["string", "null"] },
+      "emailList": {
+        "type": "array",
+        "items": { "type": "string" }
+      },
+      "emails": {
+        "type": "array",
+        "items": { "type": "object" }
+      },
+      "phones": {
+        "type": "array",
+        "items": { "type": "string" }
+      },
+      "socialLinks": { "type": "object" },
+      "emailProvider": { "type": ["string", "null"] },
+      "hasSpf": { "type": ["boolean", "null"] },
+      "dmarcPolicy": { "type": ["string", "null"] },
+      "dnsAuth": { "type": ["object", "null"] },
+      "techStack": {
+        "type": "array",
+        "items": { "type": "string" }
+      },
+      "techStackByCategory": { "type": "object" },
+      "hasLlmsTxt": { "type": ["boolean", "null"] },
+      "aiReadiness": { "type": ["object", "null"] },
+      "pagesCrawled": {
+        "type": "array",
+        "items": { "type": "string" }
+      },
+      "pagesCrawledCount": { "type": "integer" },
+      "enrichedAt": { "type": "string" },
+      "error": { "type": ["string", "null"] }
+    }
+  },
+  "views": {
+    "overview": {
+      "title": "Enriched B2B Domains Overview",
+      "transformation": {
+        "fields": [
+          "domain",
+          "status",
+          "emailList",
+          "phones",
+          "emailProvider",
+          "hasSpf",
+          "dmarcPolicy",
+          "techStack",
+          "hasLlmsTxt",
+          "pagesCrawledCount",
+          "finalUrl",
+          "title"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "domain": {
+            "label": "Domain",
+            "format": "text"
+          },
+          "status": {
+            "label": "Status",
+            "format": "text"
+          },
+          "emailList": {
+            "label": "Emails",
+            "format": "array"
+          },
+          "phones": {
+            "label": "Phones",
+            "format": "array"
+          },
+          "emailProvider": {
+            "label": "Email Provider",
+            "format": "text"
+          },
+          "hasSpf": {
+            "label": "SPF",
+            "format": "boolean"
+          },
+          "dmarcPolicy": {
+            "label": "DMARC",
+            "format": "text"
+          },
+          "techStack": {
+            "label": "Tech Stack",
+            "format": "array"
+          },
+          "hasLlmsTxt": {
+            "label": "llms.txt",
+            "format": "boolean"
+          },
+          "pagesCrawledCount": {
+            "label": "Pages",
+            "format": "number"
+          },
+          "finalUrl": {
+            "label": "Website",
+            "format": "link"
+          },
+          "title": {
+            "label": "Site Title",
+            "format": "text"
+          }
+        }
+      }
+    }
+  }
+}

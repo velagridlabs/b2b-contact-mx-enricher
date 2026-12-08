@@ -1,0 +1,19 @@
+{
+  "name": "b2b-contact-mx-enricher",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "B2B Website Contact, Tech Stack & Live MX/SPF/DMARC Enricher by VelaGrid Labs — predictable per-domain Pay-per-Event Apify Actor.",
+  "author": "VelaGrid Labs",
+  "license": "ISC",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node --test test/unit.test.js"
+  },
+  "dependencies": {
+    "apify": "^3.2.0",
+    "cheerio": "^1.0.0"
+  }
+}
