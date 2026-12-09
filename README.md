@@ -2,7 +2,7 @@
 
 **Predictable per-domain B2B lead enrichment — contacts, 100 B2B technologies, hiring (ATS) and pricing/security buying-intent signals, live MX/SPF/DKIM/DMARC/BIMI/MTA-STS deliverability checks, and AI/GEO readiness (`llms.txt`, `robots.txt`, `sitemap.xml`) in one fast run.**
 
-Built by **VelaGrid Labs** · Pay-per-Event (`$0.002` / domain) · Paste a bulk list of domains · MCP-ready for AI Agents · Zero residential proxies required.
+Built by **VelaGrid Labs** · Predictable Pay-per-Event (`$0.002` / domain) · Bulk paste & scheduled runs · Zero-maintenance hosted pipeline · Workflow & MCP-ready for AI Agents.
 
 **Actor:** [`velagrid/b2b-contact-mx-enricher`](https://apify.com/velagrid/b2b-contact-mx-enricher) · **Source:** [github.com/velagridlabs/b2b-contact-mx-enricher](https://github.com/velagridlabs/b2b-contact-mx-enricher)
 
@@ -24,7 +24,7 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
 | **Email Quality Classification** | **`valid_mx` / `no_mx` / `disposable` / `isRole`** | Raw unverified strings (often image filenames) | Separate verifier |
 | **B2B Tech Stack (100 Signatures)** | **Included** (CRM, Chat, Analytics, CMS, Payments, Auth, Cloud/CDN) | Not included | `$10 / 1k` standalone |
 | **AI / GEO Readiness Signals** | **`/llms.txt`, `/robots.txt` AI bot rules (`GPTBot`, `ClaudeBot`, `PerplexityBot`), `sitemap.xml`** | Not included | Not included |
-| **Proxy Overhead** | **Zero residential proxies** (pure HTTP + live DNS) | Often requires expensive proxies | API rate limits |
+| **Operations & Pricing** | **Zero-maintenance hosted pipeline** (flat fee, no proxy add-ons) | Variable crawl & proxy surcharges | Multiple API keys & rate limits |
 
 ---
 
@@ -296,7 +296,7 @@ Give your AI sales, SDR, RevOps, or market-research agent live B2B domain enrich
 
 ## Built for Speed & Security
 
-- **Pure Node.js ESM + Live DNS:** Fast cold starts and sub-second per-domain enrichment without headless browser bloat or residential proxy bills.
+- **High-throughput hosted pipeline:** Fast cold starts, bounded concurrency, maintained tech/ATS signatures, and deterministic per-domain enrichment with predictable billing.
 - **Hardened SSRF Protection:** Applies to every URL, redirect hop, and every `domainsText` entry. Whitelists `http:`/`https:` only, validates all resolved IPv4/IPv6 DNS records before every request and every redirect hop (max 5 hops), blocks loopback/private/link-local/CGNAT/metadata/IPv4-mapped IPv6 ranges, pins resolved IPs against DNS rebinding, and enforces a strict 2 MB response cap (including gzip decompression bomb protection).
 
 ---
