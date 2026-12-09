@@ -1,13 +1,13 @@
 {
   "title": "B2B Website Contact, Tech Stack & MX/SPF/DMARC Enricher Input",
-  "description": "Provide a list of B2B domains or URLs to enrich. Each domain is billed once upon successful enrichment — never per crawled page.",
+  "description": "Provide a list of B2B domains or URLs (as an array and/or as bulk text) to enrich. Each domain is billed once upon successful enrichment — never per crawled page.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {
     "domains": {
       "title": "Domains or Website URLs",
       "type": "array",
-      "description": "List of B2B company domains (e.g. stripe.com) or website URLs (e.g. https://linear.app) to enrich. Duplicates are automatically deduplicated before billing.",
+      "description": "List of B2B company domains (e.g. stripe.com) or website URLs (e.g. https://linear.app) to enrich. Duplicates are automatically deduplicated before billing. You can also paste a bulk list in \"Bulk domains text\" below; both are merged.",
       "editor": "stringList",
       "prefill": [
         "stripe.com",
@@ -16,8 +16,14 @@
       ],
       "items": {
         "type": "string"
-      },
-      "minItems": 1
+      }
+    },
+    "domainsText": {
+      "title": "Bulk Domains Text",
+      "type": "string",
+      "description": "Optional bulk list of domains or URLs separated by newlines, commas, semicolons or spaces (e.g. pasted from a spreadsheet or CRM export). Entries are validated (private/loopback/internal hosts and malformed values are ignored and never billed), deduplicated case-insensitively and merged with \"Domains or Website URLs\". Up to 10,000 entries / 500,000 characters.",
+      "editor": "textarea",
+      "maxLength": 500000
     },
     "maxPagesPerDomain": {
       "title": "Max Pages per Domain",
@@ -29,16 +35,16 @@
       "editor": "number"
     },
     "verifyDnsAuth": {
-      "title": "Verify Live MX / SPF / DMARC & Email Provider",
+      "title": "Verify Live MX / SPF / DMARC / DKIM / BIMI / MTA-STS & Email Provider",
       "type": "boolean",
-      "description": "Perform live DNS MX, SPF, and DMARC lookups for each domain and discovered email domain, detect email provider (Google Workspace, Microsoft 365, Proton, Zoho, Fastmail, Mimecast, Proofpoint, Cloudflare, etc.), and classify emails (valid_mx, no_mx, disposable, role).",
+      "description": "Perform live DNS lookups for each domain: MX, SPF, DMARC plus deliverability hardening (BIMI, MTA-STS and common DKIM selectors: google, selector1, selector2, s1, hs1, k1). Detects the email provider (Google Workspace, Microsoft 365, Proton, Zoho, Fastmail, Mimecast, Proofpoint, Cloudflare, etc.) and classifies emails (valid_mx, no_mx, disposable, role). Failed DNS lookups are reported as null, never as missing.",
       "default": true,
       "editor": "checkbox"
     },
     "detectTechStack": {
       "title": "Detect B2B Tech Stack (90+ Signatures)",
       "type": "boolean",
-      "description": "Detect CRM, support chat, analytics, CMS/frameworks, payment processors, auth, and CDN/cloud infrastructure from HTML, scripts, and HTTP headers.",
+      "description": "Detect CRM, support chat, analytics, CMS/frameworks, payment processors, auth, CDN/cloud infrastructure and hiring ATS platforms (Greenhouse, Lever, Ashby, Workable, BambooHR) from HTML, scripts, and HTTP headers.",
       "default": true,
       "editor": "checkbox"
     },
@@ -68,8 +74,5 @@
       "editor": "number",
       "unit": "ms"
     }
-  },
-  "required": [
-    "domains"
-  ]
+  }
 }

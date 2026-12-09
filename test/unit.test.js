@@ -26,11 +26,16 @@ import {
     classifyEmail,
     checkDomainDnsAuth,
     createDnsCache,
+    parseBimiRecords,
+    parseMtaStsRecords,
+    hasDkimKeyRecord,
+    COMMON_DKIM_SELECTORS,
 } from '../src/dns_auth.js';
 
 import {
     TECH_SIGNATURES,
     detectTechStack,
+    detectAtsPlatforms,
     mergeTechDetections,
 } from '../src/tech_stack.js';
 
@@ -44,13 +49,18 @@ import {
     parseRobotsTxt,
     normalizePhone,
     crawlDomain,
+    extractIntentLinks,
+    buildFailureRecord,
 } from '../src/crawler.js';
 
 import {
     CHARGE_EVENT_NAME,
     parseActorInput,
+    parseDomainsText,
     deduplicateInputs,
     runEnrichmentPipeline,
+    MAX_DOMAINS_TEXT_CHARS,
+    MAX_DOMAINS_TEXT_DOMAINS,
 } from '../src/main.js';
 
 // ============================================================================
@@ -1012,4 +1022,500 @@ test('Extraction: bounded email output, no truncated non-ASCII addresses, body-l
     });
     assert.equal(result.status, 'enriched');
     assert.equal(result.emailList.length, 100);
+});
+
+
+// ============================================================================
+// 8. T-013: DELIVERABILITY (BIMI / MTA-STS / DKIM), BUYING INTENT, ATS, domainsText
+// ============================================================================
+const dnsErr = (code) => Object.assign(new Error(code), { code });
+
+/** Build a resolver from a name -> records map; unknown names are NXDOMAIN. */
+const mapResolver = ({ txt = {}, cname = {}, mx = [{ exchange: 'aspmx.l.google.com', priority: 1 }] } = {}) => ({
+    resolveMx: async () => mx,
+    resolveTxt: async (name) => {
+        const v = txt[name];
+        if (v instanceof Error) throw v;
+        if (typeof v === 'function') return v();
+        if (v === undefined) throw dnsErr('ENOTFOUND');
+        return v;
+    },
+    resolveCname: async (name) => {
+        const v = cname[name];
+        if (v instanceof Error) throw v;
+        if (v === undefined) throw dnsErr('ENODATA');
+        return v;
+    },
+});
+
+test('Deliverability: parses BIMI (logo + VMC), MTA-STS and DKIM key records strictly', () => {
+    const bimi = parseBimiRecords([['v=BIMI1; l=https://acme.io/logo.svg; a=https://acme.io/vmc.pem']]);
+    assert.deepEqual(bimi, {
+        hasBimi: true,
+        bimiRecord: 'v=BIMI1; l=https://acme.io/logo.svg; a=https://acme.io/vmc.pem',
+        bimiLogoUrl: 'https://acme.io/logo.svg',
+        bimiHasVmc: true,
+        bimiVmcUrl: 'https://acme.io/vmc.pem',
+    });
+    // Logo only (no authority evidence); non-https and junk URLs are never reported
+    const noVmc = parseBimiRecords(['v=bimi1; l=https://acme.io/l.svg; a=']);
+    assert.equal(noVmc.hasBimi, true);
+    assert.equal(noVmc.bimiHasVmc, false);
+    assert.equal(parseBimiRecords(['v=BIMI1; l=http://acme.io/l.svg; a=javascript:alert(1)']).bimiLogoUrl, null);
+    assert.equal(parseBimiRecords(['v=BIMI1; l=javascript:alert(1)']).bimiLogoUrl, null);
+    assert.equal(parseBimiRecords(['v=spf1 -all']).hasBimi, false);
+    assert.equal(parseBimiRecords([]).hasBimi, false);
+
+    assert.deepEqual(parseMtaStsRecords([['v=STSv1; id=20240101T000000']]), {
+        hasMtaSts: true, mtaStsId: '20240101T000000', mtaStsRecord: 'v=STSv1; id=20240101T000000',
+    });
+    assert.equal(parseMtaStsRecords(['v=STSv1; id=bad id!']).mtaStsId, null);
+    assert.equal(parseMtaStsRecords(['v=DMARC1; p=none']).hasMtaSts, false);
+
+    assert.equal(hasDkimKeyRecord([['v=DKIM1; k=rsa; p=MIGfMA0GCSq', 'GSIb3DQEB']]), true);
+    assert.equal(hasDkimKeyRecord(['k=rsa; p=ABCDEF']), true);
+    assert.equal(hasDkimKeyRecord(['v=DKIM1; p=']), false, 'revoked key');
+    assert.equal(hasDkimKeyRecord(['v=spf1 include:_spf.google.com -all']), false);
+    assert.equal(hasDkimKeyRecord([]), false);
+});
+
+test('Deliverability: live BIMI, MTA-STS and DKIM selectors are found (TXT and CNAME) and reported', async () => {
+    const queried = [];
+    const base = mapResolver({
+        txt: {
+            'acme.io': [['v=spf1 include:_spf.google.com -all']],
+            '_dmarc.acme.io': [['v=DMARC1; p=reject; rua=mailto:d@acme.io']],
+            'default._bimi.acme.io': [['v=BIMI1; l=https://acme.io/logo.svg; a=https://acme.io/vmc.pem']],
+            '_mta-sts.acme.io': [['v=STSv1; id=abc123']],
+            'google._domainkey.acme.io': [['v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4']],
+            'k1._domainkey.acme.io': [['k=rsa; p=ZZZ']],
+        },
+        cname: {
+            'selector1._domainkey.acme.io': ['selector1-acme-io._domainkey.acme.onmicrosoft.com'],
+        },
+    });
+    const resolver = {
+        ...base,
+        resolveTxt: async (n) => { queried.push(n); return base.resolveTxt(n); },
+    };
+    const res = await checkDomainDnsAuth('www.acme.io', { resolver });
+
+    // Backward-compatible fields are untouched
+    assert.equal(res.hasSpf, true);
+    assert.equal(res.spfQualifier, '-all');
+    assert.equal(res.dmarcPolicy, 'reject');
+    assert.equal(res.hasMx, true);
+    assert.equal(res.emailProvider, 'Google Workspace');
+
+    assert.equal(res.hasBimi, true);
+    assert.equal(res.bimiLogoUrl, 'https://acme.io/logo.svg');
+    assert.equal(res.bimiHasVmc, true);
+    assert.equal(res.hasMtaSts, true);
+    assert.equal(res.mtaStsId, 'abc123');
+    assert.equal(res.hasDkim, true);
+    assert.deepEqual(res.dkimSelectorsFound, ['google', 'selector1', 'k1']);
+
+    assert.ok(queried.includes('default._bimi.acme.io'));
+    assert.ok(queried.includes('_mta-sts.acme.io'));
+    for (const sel of ['google', 'selector1', 'selector2', 's1', 'hs1', 'k1']) {
+        assert.ok(queried.includes(`${sel}._domainkey.acme.io`), `queried ${sel}`);
+    }
+    assert.deepEqual([...COMMON_DKIM_SELECTORS], ['google', 'selector1', 'selector2', 's1', 'hs1', 'k1']);
+});
+
+test('Deliverability: NXDOMAIN / NODATA reports missing (false), not unknown', async () => {
+    const res = await checkDomainDnsAuth('acme.io', { resolver: mapResolver({ txt: {} }) });
+    assert.equal(res.hasBimi, false);
+    assert.equal(res.bimiHasVmc, false);
+    assert.equal(res.hasMtaSts, false);
+    assert.equal(res.hasDkim, false);
+    assert.deepEqual(res.dkimSelectorsFound, []);
+    assert.equal(res.hasSpf, false);
+});
+
+test('Deliverability: timeouts and SERVFAIL are null-on-error and never fail the domain', async () => {
+    const hang = () => new Promise(() => {});
+    const dkimNames = COMMON_DKIM_SELECTORS.map((sel) => `${sel}._domainkey.acme.io`);
+
+    // Everything extra errors (mixed timeout + SERVFAIL); core records still resolve
+    const txt = {
+        'acme.io': [['v=spf1 -all']],
+        '_dmarc.acme.io': [['v=DMARC1; p=none']],
+        'default._bimi.acme.io': hang,
+        '_mta-sts.acme.io': dnsErr('ESERVFAIL'),
+    };
+    dkimNames.forEach((n, i) => { txt[n] = i % 2 ? hang : dnsErr('ESERVFAIL'); });
+    const cname = Object.fromEntries(dkimNames.map((n) => [n, dnsErr('ESERVFAIL')]));
+
+    const started = Date.now();
+    const res = await checkDomainDnsAuth('acme.io', { resolver: mapResolver({ txt, cname }), timeoutMs: 30 });
+    assert.ok(Date.now() - started < 1_500, 'strict per-query timeouts bound the total time');
+
+    assert.equal(res.hasBimi, null);
+    assert.equal(res.bimiHasVmc, null);
+    assert.equal(res.bimiLogoUrl, null);
+    assert.equal(res.hasMtaSts, null);
+    assert.equal(res.hasDkim, null, 'all DKIM queries errored -> unknown');
+    assert.deepEqual(res.dkimSelectorsFound, []);
+    // The domain itself is not failed: core fields intact
+    assert.equal(res.hasMx, true);
+    assert.equal(res.hasSpf, true);
+    assert.equal(res.dmarcPolicy, 'none');
+
+    // A resolver that throws synchronously / without resolveCname is also tolerated
+    const sync = await checkDomainDnsAuth('acme.io', {
+        resolver: {
+            resolveMx: async () => [],
+            resolveTxt: () => { throw new Error('boom'); },
+        },
+    });
+    assert.equal(sync.hasDkim, null);
+    assert.equal(sync.hasBimi, null);
+    assert.equal(sync.hasMtaSts, null);
+});
+
+test('Deliverability: hasDkim is false on mixed missing/errored, true when any selector is found', async () => {
+    const dkimNames = COMMON_DKIM_SELECTORS.map((sel) => `${sel}._domainkey.acme.io`);
+    const mixed = Object.fromEntries(dkimNames.map((n, i) => [n, i === 0 ? dnsErr('ESERVFAIL') : dnsErr('ENOTFOUND')]));
+    const none = await checkDomainDnsAuth('acme.io', {
+        resolver: mapResolver({ txt: mixed, cname: { [dkimNames[0]]: dnsErr('ESERVFAIL') } }),
+    });
+    assert.equal(none.hasDkim, false);
+
+    const found = await checkDomainDnsAuth('acme.io', {
+        resolver: mapResolver({
+            txt: { ...Object.fromEntries(dkimNames.map((n) => [n, dnsErr('ESERVFAIL')])), 's1._domainkey.acme.io': [['v=DKIM1; p=KEY']] },
+            cname: Object.fromEntries(dkimNames.map((n) => [n, dnsErr('ESERVFAIL')])),
+        }),
+    });
+    assert.equal(found.hasDkim, true);
+    assert.deepEqual(found.dkimSelectorsFound, ['s1']);
+});
+
+test('Deliverability: extra DNS queries use bounded concurrency and are cached per domain', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let calls = 0;
+    const slow = async () => {
+        calls += 1;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 5));
+        inFlight -= 1;
+        throw dnsErr('ENOTFOUND');
+    };
+    const resolver = { resolveMx: async () => [], resolveTxt: slow, resolveCname: slow };
+    const cache = createDnsCache();
+    await checkDomainDnsAuth('acme.io', { resolver, cache });
+    // 2 core TXT + at most 6 deliverability probes in flight (plus null MX): never one-per-selector fan-out
+    assert.ok(maxInFlight <= 8, `max in flight ${maxInFlight}`);
+    const callsAfterFirst = calls;
+    assert.ok(callsAfterFirst >= 2 + 2 + COMMON_DKIM_SELECTORS.length);
+    await checkDomainDnsAuth('acme.io', { resolver, cache });
+    assert.equal(calls, callsAfterFirst, 'second lookup served from cache');
+});
+
+const ATS_SAMPLES = {
+    Greenhouse: [
+        '<a href="https://boards.greenhouse.io/acme">Jobs</a>',
+        '<iframe src="https://job-boards.greenhouse.io/embed/job_board?for=acme"></iframe>',
+        '<script>window.grnhse_app = {};</script>',
+    ],
+    Lever: [
+        '<a href="https://jobs.lever.co/acme">Open roles</a>',
+        '<script src="https://api.lever.co/v0/postings/acme"></script>',
+    ],
+    Ashby: [
+        '<a href="https://jobs.ashbyhq.com/acme">Careers</a>',
+        '<script>window.ashby_embed = true;</script>',
+    ],
+    Workable: [
+        '<a href="https://apply.workable.com/acme/">Careers</a>',
+        '<a href="https://acme.workable.com/j/ABC123DEF4">Engineer</a>',
+    ],
+    BambooHR: [
+        '<a href="https://acme.bamboohr.com/careers">Careers</a>',
+        '<a href="https://acme.bamboohr.com/jobs/view.php?id=7">Role</a>',
+    ],
+};
+
+test('ATS: detects Greenhouse, Lever, Ashby, Workable and BambooHR from links, scripts and embeds', () => {
+    for (const [platform, samples] of Object.entries(ATS_SAMPLES)) {
+        for (const body of samples) {
+            const html = `<html><body>${body}</body></html>`;
+            assert.deepEqual(detectAtsPlatforms({ html }), [platform], `${platform}: ${body}`);
+            const tech = mergeTechDetections([detectTechStack({ html })]);
+            assert.ok(tech.techStack.includes(platform));
+            assert.deepEqual(tech.techStackByCategory.hiring_ats, [platform]);
+        }
+    }
+    const multi = `<a href="https://jobs.lever.co/a">x</a><a href="https://boards.greenhouse.io/a">y</a>`;
+    assert.deepEqual(detectAtsPlatforms({ html: multi }), ['Greenhouse', 'Lever']);
+});
+
+test('ATS: prose mentions and look-alike hosts are not detected', () => {
+    const prose = '<p>We hire via boards.greenhouse.io, jobs.lever.co, jobs.ashbyhq.com, apply.workable.com and bamboohr.com/careers</p>';
+    assert.deepEqual(detectAtsPlatforms({ html: prose }), []);
+    const lookalike = '<a href="https://boards.greenhouse.io.evil.example/x">x</a><a href="https://notlever.co/a">y</a>'
+        + '<a href="https://evil.example/bamboohr.com/other">z</a>';
+    assert.deepEqual(detectAtsPlatforms({ html: lookalike }), []);
+});
+
+test('Buying intent: extracts same-site /pricing /careers /jobs /security /trust and rejects cross-site links', () => {
+    const html = `<html><body>
+        <a href="/pricing">Pricing</a>
+        <a href="https://www.acme.io/en/careers?utm_source=x#top">Careers</a>
+        <a href="/company/jobs/">Jobs</a>
+        <a href="/security">Security</a>
+        <a href="/trust-center">Trust</a>
+        <a href="https://evil.example/pricing">Fake pricing</a>
+        <a href="https://docs.acme.io/security">Docs sub-domain</a>
+        <a href="http://user:pw@acme.io/jobs">Credentialed</a>
+        <a href="javascript:alert(1)">x</a>
+        <a href="/blog/pricing">Blog</a>
+    </body></html>`;
+    const $ = cheerio.load(html);
+    const links = extractIntentLinks($, 'https://acme.io/');
+    assert.deepEqual(links, {
+        pricing: 'https://acme.io/pricing',
+        careers: 'https://www.acme.io/en/careers',
+        jobs: 'https://acme.io/company/jobs',
+        security: 'https://acme.io/security',
+        trust: 'https://acme.io/trust-center',
+    });
+
+    const onlyForeign = cheerio.load(`<a href="https://evil.example/pricing">p</a><a href="//evil.example/careers">c</a>
+        <a href="https://169.254.169.254/jobs">m</a><a href="https://acme.io.evil.example/trust">t</a>`);
+    assert.deepEqual(extractIntentLinks(onlyForeign, 'https://acme.io/'), {
+        pricing: null, careers: null, jobs: null, security: null, trust: null,
+    });
+
+    // A blocked/private page host never yields intent links, even for its own paths
+    const internal = cheerio.load('<a href="/pricing">p</a>');
+    assert.equal(extractIntentLinks(internal, 'http://localhost/').pricing, null);
+    assert.equal(extractIntentLinks(internal, 'http://10.0.0.5/').pricing, null);
+    assert.equal(extractIntentLinks(internal, 'not a url').pricing, null);
+});
+
+test('Buying intent: crawlDomain surfaces intent pages, ATS and hiring flags without cross-site requests', async () => {
+    const requested = [];
+    const home = `<!doctype html><html><head><title>Acme</title></head><body>
+        <a href="/pricing">Pricing</a>
+        <a href="/careers">Careers</a>
+        <a href="https://evil.example/jobs">Evil jobs</a>
+        <a href="https://boards.greenhouse.io/acme">Open roles</a>
+        <a href="/security">Security</a>
+    </body></html>`;
+    const fetchFn = async (url) => {
+        requested.push(url);
+        if (url === 'https://acme.io/') return htmlResponse(url, home);
+        if (url === 'https://acme.io/careers') {
+            return htmlResponse(url, '<html><body><a href="https://jobs.lever.co/acme">Roles</a></body></html>');
+        }
+        return { url, status: 404, headers: {}, body: '', skippedByContentType: false };
+    };
+
+    for (const detectTechStackFlag of [true, false]) {
+        requested.length = 0;
+        const result = await crawlDomain('acme.io', {
+            verifyDnsAuth: false, checkAiReadiness: false, detectTechStack: detectTechStackFlag, maxPagesPerDomain: 4, fetchFn,
+        });
+        assert.equal(result.status, 'enriched');
+        assert.equal(result.pricingUrl, 'https://acme.io/pricing');
+        assert.equal(result.careersUrl, 'https://acme.io/careers');
+        assert.equal(result.jobsUrl, null);
+        assert.equal(result.securityTrustUrl, 'https://acme.io/security');
+        assert.equal(result.intentPages.pricing, 'https://acme.io/pricing');
+        assert.equal(result.hasPricingPage, true);
+        assert.equal(result.isHiring, true);
+        assert.equal(result.hasTrustCenter, true);
+        assert.deepEqual(result.atsPlatforms, ['Greenhouse', 'Lever']);
+        assert.equal(result.techStack.includes('Greenhouse'), detectTechStackFlag);
+        assert.ok(requested.every((u) => new URL(u).origin === 'https://acme.io'), `same-origin only: ${requested}`);
+    }
+
+    // No signals: all flags off, summary fields still present
+    const bare = await crawlDomain('bare.io', {
+        verifyDnsAuth: false, checkAiReadiness: false, maxPagesPerDomain: 1,
+        fetchFn: async (url) => htmlResponse(url, '<html><body>Hello</body></html>'),
+    });
+    assert.deepEqual(
+        [bare.hasPricingPage, bare.isHiring, bare.hasTrustCenter, bare.pricingUrl, bare.careersUrl, bare.securityTrustUrl],
+        [false, false, false, null, null, null],
+    );
+    assert.deepEqual(bare.atsPlatforms, []);
+});
+
+test('Deliverability: crawlDomain exposes top-level DKIM / BIMI / MTA-STS summary and failed rows carry null fields', async () => {
+    const result = await crawlDomain('acme.io', {
+        checkAiReadiness: false,
+        maxPagesPerDomain: 1,
+        fetchFn: async (url) => htmlResponse(url, '<html><body>hi</body></html>'),
+        dnsResolver: mapResolver({
+            txt: {
+                'default._bimi.acme.io': [['v=BIMI1; l=https://acme.io/l.svg']],
+                '_mta-sts.acme.io': [['v=STSv1; id=1']],
+                's1._domainkey.acme.io': [['v=DKIM1; p=K']],
+            },
+        }),
+    });
+    assert.equal(result.hasBimi, true);
+    assert.equal(result.hasMtaSts, true);
+    assert.equal(result.hasDkim, true);
+    assert.deepEqual(result.dkimSelectorsFound, ['s1']);
+    assert.equal(result.dnsAuth.bimiLogoUrl, 'https://acme.io/l.svg');
+
+    const off = await crawlDomain('acme.io', {
+        verifyDnsAuth: false,
+        checkAiReadiness: false,
+        maxPagesPerDomain: 1,
+        fetchFn: async (url) => htmlResponse(url, '<html><body>hi</body></html>'),
+    });
+    assert.deepEqual([off.hasDkim, off.hasBimi, off.hasMtaSts, off.dkimSelectorsFound], [null, null, null, []]);
+
+    const failed = await crawlDomain('http://127.0.0.1', {});
+    assert.equal(failed.status, 'failed');
+    assert.deepEqual(
+        [failed.hasDkim, failed.hasBimi, failed.hasMtaSts, failed.isHiring, failed.hasPricingPage, failed.atsPlatforms],
+        [null, null, null, false, false, []],
+    );
+    assert.deepEqual(Object.keys(failed).sort(), Object.keys(buildFailureRecord({ input: 'x', domain: 'x', errorCode: 'E', error: 'e' })).sort());
+});
+
+test('domainsText: parses newline / CSV / semicolon / whitespace / mixed URLs, dedupes case-insensitively in order', () => {
+    const text = `Stripe.com
+        linear.app, https://www.Apify.com/about ; plausible.io\tSTRIPE.COM
+        "https://linear.app/pricing",  (notion.so)  apify.com.
+        <vercel.com>`;
+    const parsed = parseDomainsText(text);
+    assert.deepEqual(parsed.domains, [
+        'Stripe.com', 'linear.app', 'https://www.Apify.com/about', 'plausible.io', 'notion.so', 'vercel.com',
+    ]);
+    assert.equal(parsed.duplicatesRemoved, 3);
+    assert.equal(parsed.rejectedCount, 0);
+    assert.equal(parsed.truncated, false);
+
+    for (const empty of [undefined, null, '', '   \n , ;', 42, {}]) {
+        assert.deepEqual(parseDomainsText(empty).domains, []);
+    }
+});
+
+test('domainsText: merges with domains[] without duplicates; domains-only and text-only runs work', () => {
+    const domainsOnly = parseActorInput({ domains: [' stripe.com ', 'linear.app'] });
+    assert.deepEqual(domainsOnly.domains, ['stripe.com', 'linear.app']);
+    assert.equal(domainsOnly.domainsText.accepted, 0);
+
+    const textOnly = parseActorInput({ domainsText: 'stripe.com\nlinear.app,apify.com' });
+    assert.deepEqual(textOnly.domains, ['stripe.com', 'linear.app', 'apify.com']);
+    assert.equal(textOnly.domainsText.accepted, 3);
+
+    const combined = parseActorInput({
+        domains: ['stripe.com', 'https://www.linear.app/'],
+        domainsText: 'LINEAR.app; apify.com\nStripe.com',
+        maxConcurrency: 3,
+    });
+    assert.deepEqual(combined.domains, ['stripe.com', 'https://www.linear.app/', 'LINEAR.app', 'apify.com', 'Stripe.com']);
+    assert.equal(combined.maxConcurrency, 3);
+    const { items, duplicateCount } = deduplicateInputs(combined.domains);
+    assert.deepEqual(items, ['stripe.com', 'https://www.linear.app/', 'apify.com']);
+    assert.equal(duplicateCount, 2);
+
+    // Non-string domainsText is ignored and does not break the run
+    assert.deepEqual(parseActorInput({ domains: ['a.io'], domainsText: ['b.io'] }).domains, ['a.io']);
+});
+
+test('domainsText: rejects private / loopback / link-local / metadata / invalid entries cleanly', () => {
+    const hostile = [
+        'localhost', '127.0.0.1', 'http://127.0.0.1:8080/admin', '10.0.0.1', '192.168.1.1', '172.16.5.4',
+        '169.254.169.254', 'http://169.254.169.254/latest/meta-data', '100.64.0.1', '0.0.0.0',
+        '[::1]', 'http://[fd00::1]/', 'metadata.google.internal', 'service.internal', 'printer.local',
+        'file:///etc/passwd', 'ftp://example.org', 'javascript:alert(1)', 'http://user:pw@evil.example/',
+        'nodots', 'a..b', '-bad-.com',
+    ];
+    const good = 'good.example, ok.io';
+    const parsed = parseDomainsText(`${hostile.join('\n')}\n${good}`);
+    assert.deepEqual(parsed.domains, ['good.example', 'ok.io']);
+    assert.ok(parsed.rejectedCount >= hostile.length - 2, `rejected ${parsed.rejectedCount}`);
+    assert.ok(parsed.rejected.length <= 50, 'reported rejections are bounded');
+    assert.ok(parsed.rejected.every((r) => typeof r.reason === 'string' && r.entry.length <= 120));
+    assert.ok(!parsed.domains.some((d) => /127|169|localhost|internal|local$/.test(d)));
+});
+
+test('domainsText: oversized input is bounded and hostile tokens finish in linear time', async () => {
+    // Oversized text is truncated at the character cap
+    const huge = `${'a'.repeat(100)}.io\n`.repeat(Math.ceil((MAX_DOMAINS_TEXT_CHARS + 10_000) / 104));
+    const truncated = parseDomainsText(huge);
+    assert.equal(truncated.truncated, true);
+    assert.ok(truncated.domains.length <= 1, 'identical entries dedupe');
+
+    // More distinct entries than the cap: bounded, flagged truncated
+    const many = Array.from({ length: MAX_DOMAINS_TEXT_DOMAINS + 500 }, (_, i) => `h${i}.io`).join(',');
+    const manyParsed = parseDomainsText(many.slice(0, MAX_DOMAINS_TEXT_CHARS));
+    assert.ok(manyParsed.domains.length <= MAX_DOMAINS_TEXT_DOMAINS);
+    assert.equal(manyParsed.truncated, true);
+
+    // A single enormous token is rejected; hostile punctuation runs stay linear
+    await within(1_000, 'domainsText hostile tokens', () => {
+        const giant = parseDomainsText(`${'.'.repeat(400_000)}a ${'('.repeat(400_000)}`);
+        assert.deepEqual(giant.domains, []);
+        assert.ok(giant.rejectedCount >= 1);
+        parseDomainsText(`${'a.'.repeat(200_000)}`);
+        parseDomainsText(`${'"'.repeat(1_500)}x.io${')'.repeat(1_500)}`);
+        parseDomainsText(' ,;\n'.repeat(120_000));
+    });
+});
+
+test('Billing: domainsText runs charge only enriched domains; rejected/invalid/failed entries are $0', async () => {
+    const parsed = parseActorInput({
+        domains: ['stripe.com', 'no-such-host.invalid'],
+        domainsText: 'linear.app; localhost\n169.254.169.254, https://www.stripe.com/\nboom.io',
+        maxConcurrency: 1,
+    });
+    assert.equal(parsed.domainsText.rejectedCount, 2);
+
+    const enrichedCalls = [];
+    const charges = [];
+    const pushed = [];
+    const summary = await runEnrichmentPipeline({
+        input: parsed,
+        isPayPerEvent: true,
+        getRemainingChargeable: () => 100,
+        enrichFn: async (raw) => {
+            enrichedCalls.push(raw);
+            if (raw.includes('invalid')) return { input: raw, domain: raw, status: 'failed', errorCode: 'DNS_ERROR', error: 'nx' };
+            if (raw === 'boom.io') throw new Error('unexpected');
+            return enrichedStub(raw);
+        },
+        chargeFn: async ({ eventName, count }) => {
+            assert.equal(eventName, 'domain-enriched');
+            charges.push(count);
+            return { chargedCount: count, eventChargeLimitReached: false };
+        },
+        pushDataFn: async (item) => { pushed.push(item); },
+    });
+
+    assert.deepEqual(enrichedCalls, ['stripe.com', 'no-such-host.invalid', 'linear.app', 'boom.io']);
+    assert.equal(charges.length, 2);
+    assert.equal(summary.chargedCount, 2);
+    assert.equal(summary.enrichedCount, 2);
+    assert.equal(summary.failedCount, 2);
+    assert.equal(summary.duplicatesRemoved, 1);
+    assert.equal(summary.domainsText.rejectedCount, 2);
+    assert.equal(summary.domainsText.accepted, 3);
+    assert.equal(pushed.filter((p) => p.status === 'failed').length, 2);
+    const unexpected = pushed.find((p) => p.errorCode === 'UNEXPECTED_ERROR');
+    assert.equal(unexpected.hasDkim, null);
+    assert.deepEqual(unexpected.atsPlatforms, []);
+    assert.equal(CHARGE_EVENT_NAME, 'domain-enriched');
+});
+
+test('ReDoS: hostile ATS / intent-link inputs finish in linear time', async () => {
+    await within(1_500, 'ATS and intent hostile hrefs', () => {
+        const evil = `https://${'a.'.repeat(1_000)}bamboohr.com/`;
+        const slashes = `https://acme.io/${'/'.repeat(100_000)}pricing`;
+        const html = `<a href="${evil}x">1</a><a href="${slashes}">2</a><a href="//${'-'.repeat(2_000)}workable.com/j">3</a>`
+            + Array.from({ length: 6_000 }, (_, i) => `<a href="/p${i}">${i}</a>`).join('');
+        detectAtsPlatforms({ html });
+        extractIntentLinks(cheerio.load(html), 'https://acme.io/');
+    });
 });

@@ -1,8 +1,10 @@
 # B2B Website Contact, Tech Stack & MX/SPF/DMARC Enricher
 
-**Predictable per-domain B2B lead enrichment — contacts, 90+ B2B technologies, live MX/SPF/DMARC email provider verification, and AI/GEO readiness (`llms.txt`, `robots.txt`, `sitemap.xml`) in one fast run.**
+**Predictable per-domain B2B lead enrichment — contacts, 100 B2B technologies, hiring (ATS) and pricing/security buying-intent signals, live MX/SPF/DKIM/DMARC/BIMI/MTA-STS deliverability checks, and AI/GEO readiness (`llms.txt`, `robots.txt`, `sitemap.xml`) in one fast run.**
 
-Built by **VelaGrid Labs** · Pay-per-Event (`$0.002` / domain) · MCP-ready for AI Agents · Zero residential proxies required.
+Built by **VelaGrid Labs** · Pay-per-Event (`$0.002` / domain) · Paste a bulk list of domains · MCP-ready for AI Agents · Zero residential proxies required.
+
+**Actor:** [`velagrid/b2b-contact-mx-enricher`](https://apify.com/velagrid/b2b-contact-mx-enricher) · **Source:** [github.com/velagridlabs/b2b-contact-mx-enricher](https://github.com/velagridlabs/b2b-contact-mx-enricher)
 
 ---
 
@@ -17,8 +19,10 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
 | **Pricing Model** | **Flat `$0.002` / enriched domain** (`$2.00 / 1k`) | Unpredictable per-page crawl bills | `$10–$25 / 1k` combined across 3 tools |
 | **Crawl Budget Control** | **5 high-signal pages/domain by default (hard max 8)** (Contact, About, Team, Imprint, Legal — never blogs/pagination) | Crawls hundreds of low-signal blog & archive pages | N/A |
 | **Live MX / SPF / DMARC + Provider** | **Included** (Google Workspace, Microsoft 365, Proton, Zoho, Fastmail, Mimecast, Proofpoint, Cloudflare, HEY, etc.) | Not included | Separate subscription |
+| **Deliverability Hardening (DKIM, BIMI, MTA-STS)** | **Included** — common DKIM selectors, BIMI logo/VMC, MTA-STS policy id | Not included | Separate deliverability tool |
+| **Buying-Intent & Hiring Signals** | **Included** — pricing / careers / jobs / security / trust pages + ATS (Greenhouse, Lever, Ashby, Workable, BambooHR) | Not included | Separate intent-data subscription |
 | **Email Quality Classification** | **`valid_mx` / `no_mx` / `disposable` / `isRole`** | Raw unverified strings (often image filenames) | Separate verifier |
-| **B2B Tech Stack (90+ Signatures)** | **Included** (CRM, Chat, Analytics, CMS, Payments, Auth, Cloud/CDN) | Not included | `$10 / 1k` standalone |
+| **B2B Tech Stack (100 Signatures)** | **Included** (CRM, Chat, Analytics, CMS, Payments, Auth, Cloud/CDN) | Not included | `$10 / 1k` standalone |
 | **AI / GEO Readiness Signals** | **`/llms.txt`, `/robots.txt` AI bot rules (`GPTBot`, `ClaudeBot`, `PerplexityBot`), `sitemap.xml`** | Not included | Not included |
 | **Proxy Overhead** | **Zero residential proxies** (pure HTTP + live DNS) | Often requires expensive proxies | API rate limits |
 
@@ -36,10 +40,18 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
    - Live `MX` resolution with automatic **email provider detection** (Google Workspace, Microsoft 365, Proton Mail, Zoho Mail, Fastmail, Mimecast, Proofpoint, Cloudflare Email Routing, Amazon WorkMail/SES, HEY, Barracuda, Cisco, and more).
    - Live `SPF` (`v=spf1`) parsing including qualifier (`-all`, `~all`, `?all`, `+all`) and `include:` providers (revealing ESPs like HubSpot, SendGrid, Mailgun, Postmark, Amazon SES).
    - Live `_dmarc.<domain>` parsing (`p=reject` / `quarantine` / `none`, subdomain policy `sp`, `pct`, `rua`).
-   - If a DNS query fails (timeout, SERVFAIL), the affected fields are `null` (unknown) rather than reported as missing.
+   - **DKIM:** probes the common selectors `google`, `selector1`, `selector2`, `s1`, `hs1`, `k1` (TXT key or CNAME delegation) → `dkimSelectorsFound` + `hasDkim`.
+   - **BIMI:** `default._bimi.<domain>` → `hasBimi`, logo URL (`bimiLogoUrl`) and whether a Verified Mark Certificate authority is published (`bimiHasVmc`).
+   - **MTA-STS:** `_mta-sts.<domain>` → `hasMtaSts` and policy `mtaStsId`.
+   - If a DNS query fails (timeout, SERVFAIL), the affected fields are `null` (unknown) rather than reported as missing. A DNS failure never fails the domain. Extra lookups use strict per-query timeouts and bounded concurrency.
    - Per-email classification: `status` (`valid_mx`, `no_mx`, `disposable`, `unchecked`), `isRole` (`sales@`, `info@`, `support@` vs personal), and `isDisposable`.
 
-3. **90+ B2B Tech Stack Signatures**
+3. **Buying-Intent & Hiring Signals**
+   - Detects same-site `/pricing`, `/careers`, `/jobs`, `/security` and `/trust` pages from the crawled pages' links (exact-host only — never cross-site, never fetched or crawled just for this): `pricingUrl`, `careersUrl`, `jobsUrl`, `securityTrustUrl`, plus the `intentPages` object.
+   - Boolean flags ready for lead scoring: `hasPricingPage`, `isHiring`, `hasTrustCenter`.
+   - **Hiring ATS detection** from scripts, links, iframes and embeds: **Greenhouse**, **Lever**, **Ashby**, **Workable**, **BambooHR** → `atsPlatforms` (also listed in `techStack` under the `hiring_ats` category).
+
+4. **100 B2B Tech Stack Signatures**
    - **CRM & Marketing:** HubSpot, Salesforce/Pardot, Marketo, Klaviyo, Mailchimp, ActiveCampaign, Pipedrive, Apollo.io, Clearbit, 6sense, ZoomInfo, Brevo, Chili Piper, Customer.io.
    - **Support & Live Chat:** Intercom, Drift, Crisp, Zendesk, Freshdesk, Front, Help Scout, Tidio, LiveChat, Gorgias.
    - **Analytics & Telemetry:** Google Analytics 4, Google Tag Manager, PostHog, Mixpanel, Amplitude, Plausible, Segment, Hotjar, Microsoft Clarity, Fathom, Heap, FullStory, Sentry, Datadog RUM, RudderStack, Pendo, Matomo, Umami.
@@ -47,8 +59,9 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
    - **Payments & Billing:** Stripe, Paddle, Lemon Squeezy, Chargebee, Braintree, PayPal, Adyen, Recurly.
    - **Auth, Security & Infrastructure:** Auth0, Clerk, Okta, WorkOS, Supabase, Firebase, reCAPTCHA, Cloudflare Turnstile, hCaptcha, Cloudflare, Vercel, Netlify, AWS CloudFront, Fastly, Akamai, Fly.io, Render, Heroku.
    - **Growth & Consent:** Calendly, Cal.com, Typeform, Tally, LinkedIn Insight Tag, Meta Pixel, Google Ads, Cookiebot, OneTrust.
+   - **Hiring / ATS:** Greenhouse, Lever, Ashby, Workable, BambooHR.
 
-4. **AI / GEO Readiness Signals**
+5. **AI / GEO Readiness Signals**
    - Checks `/llms.txt` (rejecting false-positive SPA HTML catch-all pages), `/robots.txt`, and `sitemap.xml`.
    - Parses explicit `robots.txt` directives for AI crawlers including **GPTBot**, **ClaudeBot**, **PerplexityBot**, **OAI-SearchBot**, **Google-Extended**, and **CCBot**.
 
@@ -60,9 +73,9 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
 {
   "domains": [
     "stripe.com",
-    "linear.app",
-    "apify.com"
+    "linear.app"
   ],
+  "domainsText": "apify.com, https://www.plausible.io/\nnotion.so; vercel.com",
   "maxPagesPerDomain": 5,
   "verifyDnsAuth": true,
   "detectTechStack": true,
@@ -74,17 +87,32 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `domains` | `string[]` | *(required)* | Domains (`stripe.com`) or full URLs (`https://linear.app`). Duplicates are automatically removed before billing. |
+| `domains` | `string[]` | *(optional)* | Domains (`stripe.com`) or full URLs (`https://linear.app`). Duplicates are automatically removed before billing. |
+| `domainsText` | `string` | *(optional)* | **Bulk paste:** domains or URLs separated by newlines, commas, semicolons or spaces (e.g. a column copied from a spreadsheet or CRM export). Merged with `domains` and deduplicated case-insensitively, preserving order. Private/loopback/link-local/metadata IPs, internal hostnames and malformed entries are ignored (never enriched, never billed) and listed in `RUN_SUMMARY`. Max 10,000 entries / 500,000 characters. |
 | `maxPagesPerDomain` | `integer` (`1–8`) | `5` | Max high-signal pages crawled per domain (homepage + contact/about/team/imprint/legal pages). |
-| `verifyDnsAuth` | `boolean` | `true` | Run live MX, SPF, DMARC, email provider, and per-email MX/disposable/role checks. |
-| `detectTechStack` | `boolean` | `true` | Detect 90+ B2B technologies from HTML, scripts, links, meta tags, and HTTP headers. |
+| `verifyDnsAuth` | `boolean` | `true` | Run live MX, SPF, DKIM, DMARC, BIMI, MTA-STS, email provider, and per-email MX/disposable/role checks. |
+| `detectTechStack` | `boolean` | `true` | Detect 100 B2B technologies (incl. hiring ATS) from HTML, scripts, links, meta tags, and HTTP headers. |
 | `checkAiReadiness` | `boolean` | `true` | Inspect `/llms.txt`, `/robots.txt` AI bot directives, and `sitemap.xml`. |
 | `maxConcurrency` | `integer` (`1–20`) | `6` | Parallel domains enriched concurrently. |
 | `requestTimeoutMs` | `integer` (`3000–30000`) | `12000` | Per-request HTTP timeout in milliseconds. |
 
+At least one valid domain must be supplied via `domains` and/or `domainsText`. Existing `domains`-only inputs behave exactly as before.
+
+### `domainsText` Example
+
+```json
+{
+  "domainsText": "stripe.com\nlinear.app, https://www.apify.com/about ; plausible.io\nSTRIPE.COM localhost 169.254.169.254"
+}
+```
+
+This enriches `stripe.com`, `linear.app`, `apify.com` and `plausible.io` once each (case-insensitive duplicate `STRIPE.COM` removed); `localhost` and the cloud-metadata IP are rejected and reported under `domainsText.rejected` in the `RUN_SUMMARY` record.
+
 ---
 
 ## Example JSON Output
+
+A company on Greenhouse would additionally show `"atsPlatforms": ["Greenhouse"]` and `"isHiring": true`.
 
 ```json
 {
@@ -156,8 +184,22 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
     "dmarcSubdomainPolicy": "reject",
     "dmarcPct": 100,
     "hasRua": true,
-    "dmarcRecord": "v=DMARC1; p=reject; sp=reject; pct=100; rua=mailto:dmarc-reports@apify.com; ri=604800"
+    "dmarcRecord": "v=DMARC1; p=reject; sp=reject; pct=100; rua=mailto:dmarc-reports@apify.com; ri=604800",
+    "hasBimi": true,
+    "bimiRecord": "v=BIMI1;l=https://apify.com/ext/apify-bimi-logo.svg;a=https://apify.com/ext/apify-bimi-certificate.pem;avp=personal",
+    "bimiLogoUrl": "https://apify.com/ext/apify-bimi-logo.svg",
+    "bimiHasVmc": true,
+    "bimiVmcUrl": "https://apify.com/ext/apify-bimi-certificate.pem",
+    "hasMtaSts": true,
+    "mtaStsId": "cf154d18ee3b5e8b",
+    "mtaStsRecord": "v=STSv1; id=cf154d18ee3b5e8b",
+    "hasDkim": true,
+    "dkimSelectorsFound": ["google"]
   },
+  "hasDkim": true,
+  "dkimSelectorsFound": ["google"],
+  "hasBimi": true,
+  "hasMtaSts": true,
   "techStack": [
     "AWS CloudFront",
     "Intercom",
@@ -168,6 +210,21 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
     "support_chat": ["Intercom"],
     "cms_framework": ["Next.js"]
   },
+  "intentPages": {
+    "pricing": "https://apify.com/pricing",
+    "careers": null,
+    "jobs": "https://apify.com/jobs",
+    "security": null,
+    "trust": null
+  },
+  "pricingUrl": "https://apify.com/pricing",
+  "careersUrl": null,
+  "jobsUrl": "https://apify.com/jobs",
+  "securityTrustUrl": null,
+  "hasPricingPage": true,
+  "isHiring": true,
+  "hasTrustCenter": false,
+  "atsPlatforms": [],
   "hasLlmsTxt": true,
   "aiReadiness": {
     "hasLlmsTxt": true,
@@ -185,12 +242,10 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
   },
   "pagesCrawled": [
     "https://apify.com/",
-    "https://apify.com/about",
     "https://apify.com/contact",
-    "https://apify.com/partners",
-    "https://apify.com/enterprise"
+    "https://apify.com/about"
   ],
-  "pagesCrawledCount": 5,
+  "pagesCrawledCount": 3,
   "enrichedAt": "2026-12-08T14:17:24.927Z",
   "error": null
 }
@@ -204,10 +259,10 @@ This Actor uses Apify's transparent **Pay-per-Event (PPE)** billing model:
 
 | Event Name | Price | When It Is Charged |
 | :--- | :--- | :--- |
-| `domain-enriched` | **`$0.002`** (`$2.00` per 1,000 domains) | Charged **once** per successfully enriched domain, regardless of whether 1 or 5 pages were inspected. |
+| `domain-enriched` | **`$0.002`** (`$2.00` per 1,000 domains) | Charged **once** per successfully enriched domain (`status: "enriched"`), regardless of how many pages were inspected or how many DNS / deliverability / intent checks ran. |
 
 ### Fair-Billing Guarantees
-- **No charge for failed domains:** Invalid inputs, unreachable websites, HTTP 4xx/5xx errors, DNS failures, and SSRF-blocked targets emit a diagnostic `status: "failed"` record and are **never charged**.
+- **No charge for failed domains:** Invalid inputs, unreachable websites, HTTP 4xx/5xx errors, DNS failures, and SSRF-blocked targets emit a diagnostic `status: "failed"` record and are **never charged**. Invalid or blocked entries in `domainsText` are dropped before enrichment and cost nothing.
 - **Automatic deduplication:** Submitting `stripe.com` and `https://www.stripe.com/` in the same run enriches and bills `stripe.com` only **once**.
 - **Strict spending cap:** Honors Apify's `maxTotalChargeUsd` budget limit immediately via `eventChargeLimitReached` — halting further enrichment cleanly the moment your budget is reached.
 
@@ -215,7 +270,7 @@ This Actor uses Apify's transparent **Pay-per-Event (PPE)** billing model:
 
 ## AI Agents & MCP (`mcp.apify.com`)
 
-Give your AI sales, SDR, RevOps, or market-research agent live B2B domain enrichment over the **Model Context Protocol (MCP)** via Apify's hosted MCP server (`https://mcp.apify.com`).
+Give your AI sales, SDR, RevOps, or market-research agent live B2B domain enrichment over the **Model Context Protocol (MCP)** via Apify's hosted MCP server (`https://mcp.apify.com/?actors=velagrid/b2b-contact-mx-enricher`).
 
 ### Connect in Claude Desktop, Cursor, or Any MCP Client
 
@@ -223,7 +278,7 @@ Give your AI sales, SDR, RevOps, or market-research agent live B2B domain enrich
 {
   "mcpServers": {
     "apify": {
-      "url": "https://mcp.apify.com?actors=keratinous_molecule_o2d/b2b-contact-mx-enricher",
+      "url": "https://mcp.apify.com/?actors=velagrid/b2b-contact-mx-enricher",
       "headers": {
         "Authorization": "Bearer YOUR_APIFY_API_TOKEN"
       }
@@ -235,15 +290,17 @@ Give your AI sales, SDR, RevOps, or market-research agent live B2B domain enrich
 ### Example Agent Prompts
 - *"Enrich `linear.app`, `plausible.io`, and `apify.com` — tell me which email provider they use, whether DMARC is enforced (`reject`), their frontend & support tech stack, and whether they publish `/llms.txt`."*
 - *"Qualify these 25 SaaS prospect domains: filter for companies using HubSpot or Intercom on Google Workspace with valid MX contact emails."*
+- *"From this list of domains, which are hiring (`isHiring`), publish a pricing page, and run Greenhouse or Lever? Rank by whether DKIM and DMARC `reject` are configured."*
 
 ---
 
 ## Built for Speed & Security
 
 - **Pure Node.js ESM + Live DNS:** Fast cold starts and sub-second per-domain enrichment without headless browser bloat or residential proxy bills.
-- **Hardened SSRF Protection:** Whitelists `http:`/`https:` only, validates all resolved IPv4/IPv6 DNS records before every request and every redirect hop (max 5 hops), blocks loopback/private/link-local/CGNAT/metadata/IPv4-mapped IPv6 ranges, pins resolved IPs against DNS rebinding, and enforces a strict 2 MB response cap (including gzip decompression bomb protection).
+- **Hardened SSRF Protection:** Applies to every URL, redirect hop, and every `domainsText` entry. Whitelists `http:`/`https:` only, validates all resolved IPv4/IPv6 DNS records before every request and every redirect hop (max 5 hops), blocks loopback/private/link-local/CGNAT/metadata/IPv4-mapped IPv6 ranges, pins resolved IPs against DNS rebinding, and enforces a strict 2 MB response cap (including gzip decompression bomb protection).
 
 ---
 
-**Author:** [VelaGrid Labs](https://apify.com)  
+**Author:** [VelaGrid Labs](https://apify.com/velagrid)  
+**Source:** [github.com/velagridlabs/b2b-contact-mx-enricher](https://github.com/velagridlabs/b2b-contact-mx-enricher)  
 **Support & Feedback:** Open an issue directly on the Actor's Issues tab on Apify Store.

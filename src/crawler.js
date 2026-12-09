@@ -1,9 +1,11 @@
+import net from 'node:net';
 import { loadHtml } from './html.js';
 import {
     safeFetch, normalizeTargetDomain, trimTrailing, SsrfError, MAX_RESPONSE_BYTES,
+    isBlockedHostname,
 } from './ssrf.js';
 import { checkDomainDnsAuth, enrichEmailsWithDns } from './dns_auth.js';
-import { detectTechStack, mergeTechDetections } from './tech_stack.js';
+import { detectTechStack, detectAtsPlatforms, mergeTechDetections } from './tech_stack.js';
 
 const HTML_CONTENT_TYPES = ['text/html', 'application/xhtml+xml'];
 
@@ -439,6 +441,156 @@ function canonicalizeInternalUrl(urlObj) {
 }
 
 /**
+ * High-intent page kinds detected from same-site links (never fetched, never crawled).
+ * The last path segment (after an optional locale prefix and at most one parent segment,
+ * e.g. `/en/pricing`, `/company/careers`) must match exactly.
+ */
+const INTENT_PAGE_RULES = {
+    pricing: /^pricing$/,
+    careers: /^(?:careers|career|join-us|work-with-us)$/,
+    jobs: /^jobs$/,
+    security: /^security$/,
+    trust: /^(?:trust|trust-center|trustcenter)$/,
+};
+
+const INTENT_KINDS = Object.keys(INTENT_PAGE_RULES);
+
+/**
+ * Extract same-site high-intent page URLs (`/pricing`, `/careers`, `/jobs`, `/security`, `/trust`)
+ * from a page's anchors. Cross-site / subdomain / non-http(s) / credentialed / private-host links are
+ * rejected, so the result is safe to report; nothing here triggers a request.
+ *
+ * @param {import('cheerio').CheerioAPI} $
+ * @param {string} pageUrl
+ * @returns {{ pricing: string | null, careers: string | null, jobs: string | null, security: string | null, trust: string | null }}
+ */
+export function extractIntentLinks($, pageUrl) {
+    const found = { pricing: null, careers: null, jobs: null, security: null, trust: null };
+    let base;
+    try {
+        base = new URL(pageUrl);
+    } catch {
+        return found;
+    }
+    const baseHost = stripWww(base.host);
+    let scanned = 0;
+
+    $('a[href]').each((_, el) => {
+        if (INTENT_KINDS.every((k) => found[k])) return false;
+        if (++scanned > 5_000) return false;
+
+        const rawHref = $(el).attr('href');
+        if (!rawHref || rawHref.length > MAX_URL_LENGTH) return;
+        const trimmed = rawHref.trim();
+        if (!trimmed || trimmed.startsWith('#') || /^(?:mailto:|tel:|javascript:|data:)/i.test(trimmed)) return;
+
+        let target;
+        try {
+            target = new URL(trimmed, base);
+        } catch {
+            return;
+        }
+        if (target.protocol !== 'http:' && target.protocol !== 'https:') return;
+        if (target.username || target.password) return;
+        // Strictly same-site: identical host (and port) modulo `www.` — never subdomains or other origins
+        if (stripWww(target.host) !== baseHost) return;
+        const hostname = target.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        if (isBlockedHostname(hostname) || net.isIP(hostname) !== 0 || hostname.includes(':')) return;
+
+        const pathLower = trimTrailing(target.pathname.toLowerCase(), '/');
+        if (!pathLower || NON_HTML_PATH_EXT_RE.test(pathLower)) return;
+        let segments = pathLower.split('/').filter(Boolean);
+        if (segments.length > 3) return;
+        if (segments.length >= 2 && /^[a-z]{2}(?:-[a-z]{2})?$/.test(segments[0])) segments = segments.slice(1);
+        if (segments.length > 2) return;
+        const last = segments[segments.length - 1];
+
+        for (const kind of INTENT_KINDS) {
+            if (!found[kind] && INTENT_PAGE_RULES[kind].test(last)) {
+                found[kind] = canonicalizeInternalUrl(target);
+            }
+        }
+    });
+    return found;
+}
+
+/**
+ * Build the buying-intent / hiring summary from per-page intent links and ATS detections.
+ * @param {Array<ReturnType<typeof extractIntentLinks>>} intentLists first entry wins per kind
+ * @param {string[][]} atsLists
+ */
+export function summarizeBuyingIntent(intentLists, atsLists) {
+    const intentPages = { pricing: null, careers: null, jobs: null, security: null, trust: null };
+    for (const list of intentLists) {
+        for (const kind of INTENT_KINDS) {
+            if (!intentPages[kind] && list?.[kind]) intentPages[kind] = list[kind];
+        }
+    }
+    const atsPlatforms = [...new Set(atsLists.flat())].sort((a, b) => a.localeCompare(b));
+    return {
+        intentPages,
+        pricingUrl: intentPages.pricing,
+        careersUrl: intentPages.careers,
+        jobsUrl: intentPages.jobs,
+        securityTrustUrl: intentPages.security ?? intentPages.trust,
+        hasPricingPage: intentPages.pricing !== null,
+        isHiring: Boolean(intentPages.careers || intentPages.jobs || atsPlatforms.length > 0),
+        hasTrustCenter: Boolean(intentPages.security || intentPages.trust),
+        atsPlatforms,
+    };
+}
+
+const EMPTY_BUYING_INTENT = () => summarizeBuyingIntent([], []);
+
+/**
+ * Failure/placeholder record shape shared by crawler failures and the pipeline's unexpected-error path.
+ * Failed records are never billed.
+ */
+export function buildFailureRecord({
+    input, domain, errorCode, error, httpStatus = null, finalUrl = null, enrichedAt = new Date().toISOString(),
+}) {
+    return {
+        input: String(input ?? ''),
+        domain: domain || String(input ?? '').trim(),
+        finalUrl,
+        status: 'failed',
+        errorCode,
+        httpStatus,
+        title: null,
+        description: null,
+        language: null,
+        emailList: [],
+        emails: [],
+        phones: [],
+        socialLinks: {
+            linkedin: null,
+            twitter: null,
+            github: null,
+            instagram: null,
+            youtube: null,
+            facebook: null,
+        },
+        emailProvider: null,
+        hasSpf: null,
+        dmarcPolicy: null,
+        hasDkim: null,
+        dkimSelectorsFound: [],
+        hasBimi: null,
+        hasMtaSts: null,
+        dnsAuth: null,
+        techStack: [],
+        techStackByCategory: {},
+        ...EMPTY_BUYING_INTENT(),
+        hasLlmsTxt: null,
+        aiReadiness: null,
+        pagesCrawled: [],
+        pagesCrawledCount: 0,
+        enrichedAt,
+        error,
+    };
+}
+
+/**
  * Select up to `maxExtraPages` highest-signal internal contact/about/team/imprint/legal URLs
  * strictly within the same site, never wandering into blogs, pagination, or assets.
  *
@@ -603,6 +755,8 @@ function parseHtmlPage({ html, headers, url, detectTech }) {
     ).trim().toLowerCase().slice(0, 35) || null;
 
     const techDetections = detectTech ? detectTechStack({ html, headers, $ }) : [];
+    const atsPlatforms = detectAtsPlatforms({ html, $ });
+    const intentLinks = extractIntentLinks($, url);
 
     // Harvest JSON-LD signals
     const jsonLdBlocks = parseJsonLdBlocks($);
@@ -694,6 +848,8 @@ function parseHtmlPage({ html, headers, url, detectTech }) {
         phones,
         socialLinks,
         techDetections,
+        atsPlatforms,
+        intentLinks,
     };
 }
 
@@ -893,8 +1049,8 @@ export async function checkAiReadiness(origin, options = {}) {
  * Enrich a single B2B domain:
  * 1) Validate & normalize domain (SSRF-safe)
  * 2) Fetch homepage + up to (maxPagesPerDomain - 1) high-signal contact/about/team/imprint/legal pages
- * 3) Detect 75+ B2B technologies
- * 4) Check live MX/SPF/DMARC & email provider + classify discovered emails
+ * 3) Detect 90+ B2B technologies, hiring ATS platforms and same-site pricing/careers/security intent pages
+ * 4) Check live MX/SPF/DMARC/DKIM/BIMI/MTA-STS & email provider + classify discovered emails
  * 5) Check AI/GEO readiness (llms.txt, robots.txt, sitemap.xml)
  *
  * @param {string} rawInput
@@ -906,7 +1062,7 @@ export async function checkAiReadiness(origin, options = {}) {
  *   requestTimeoutMs?: number,
  *   dnsCache?: ReturnType<import('./dns_auth.js').createDnsCache>,
  *   fetchFn?: typeof safeFetch,
- *   dnsResolver?: { resolveMx: (d: string) => Promise<any[]>, resolveTxt: (d: string) => Promise<any[]> },
+ *   dnsResolver?: { resolveMx: (d: string) => Promise<any[]>, resolveTxt: (d: string) => Promise<any[]>, resolveCname?: (d: string) => Promise<string[]> },
  * }} [options]
  */
 export async function crawlDomain(rawInput, options = {}) {
@@ -918,39 +1074,14 @@ export async function crawlDomain(rawInput, options = {}) {
     const fetchFn = options.fetchFn ?? safeFetch;
     const enrichedAt = new Date().toISOString();
 
-    const makeFailure = (domain, errorCode, errorMessage, httpStatus = null, finalUrl = null) => ({
-        input: String(rawInput ?? ''),
-        domain: domain || String(rawInput ?? '').trim(),
-        finalUrl,
-        status: 'failed',
+    const makeFailure = (domain, errorCode, errorMessage, httpStatus = null, finalUrl = null) => buildFailureRecord({
+        input: rawInput,
+        domain,
         errorCode,
-        httpStatus,
-        title: null,
-        description: null,
-        language: null,
-        emailList: [],
-        emails: [],
-        phones: [],
-        socialLinks: {
-            linkedin: null,
-            twitter: null,
-            github: null,
-            instagram: null,
-            youtube: null,
-            facebook: null,
-        },
-        emailProvider: null,
-        hasSpf: null,
-        dmarcPolicy: null,
-        dnsAuth: null,
-        techStack: [],
-        techStackByCategory: {},
-        hasLlmsTxt: null,
-        aiReadiness: null,
-        pagesCrawled: [],
-        pagesCrawledCount: 0,
-        enrichedAt,
         error: errorMessage,
+        httpStatus,
+        finalUrl,
+        enrichedAt,
     });
 
     let normalized;
@@ -1105,6 +1236,8 @@ export async function crawlDomain(rawInput, options = {}) {
 
     const socialLinks = { ...homeParsed.socialLinks };
     const techLists = [homeParsed.techDetections];
+    const intentLists = [homeParsed.intentLinks];
+    const atsLists = [homeParsed.atsPlatforms];
 
     for (const extra of extraPageResults) {
         if (!pagesCrawled.includes(extra.url)) {
@@ -1123,6 +1256,8 @@ export async function crawlDomain(rawInput, options = {}) {
             }
         }
         techLists.push(extra.parsed.techDetections);
+        intentLists.push(extra.parsed.intentLinks);
+        atsLists.push(extra.parsed.atsPlatforms);
     }
 
     const rawEmailEntries = [...emailSourceMap.entries()].slice(0, MAX_EMAILS_PER_DOMAIN).map(([email, sourceUrl]) => ({
@@ -1157,9 +1292,14 @@ export async function crawlDomain(rawInput, options = {}) {
         emailProvider: dnsAuth ? dnsAuth.emailProvider : null,
         hasSpf: dnsAuth ? dnsAuth.hasSpf : null,
         dmarcPolicy: dnsAuth ? dnsAuth.dmarcPolicy : null,
+        hasDkim: dnsAuth ? dnsAuth.hasDkim : null,
+        dkimSelectorsFound: dnsAuth ? dnsAuth.dkimSelectorsFound : [],
+        hasBimi: dnsAuth ? dnsAuth.hasBimi : null,
+        hasMtaSts: dnsAuth ? dnsAuth.hasMtaSts : null,
         dnsAuth,
         techStack,
         techStackByCategory,
+        ...summarizeBuyingIntent(intentLists, atsLists),
         hasLlmsTxt: aiReadiness ? aiReadiness.hasLlmsTxt : null,
         aiReadiness,
         pagesCrawled,

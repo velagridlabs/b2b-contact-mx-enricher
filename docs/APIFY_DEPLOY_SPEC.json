@@ -1,0 +1,32 @@
+{
+  "name": "b2b-contact-mx-enricher",
+  "title": "B2B Website Contact, Tech Stack & MX/SPF/DMARC Enricher",
+  "description": "Enrich B2B domains with verified emails, phones, socials, 100 tech signatures, hiring ATS and pricing/careers/security intent signals, and live MX/SPF/DKIM/DMARC/BIMI/MTA-STS deliverability checks. Failed and invalid domains are free.",
+  "seoTitle": "B2B Contact Enricher: Emails, Tech Stack, Hiring & DKIM/DMARC",
+  "seoDescription": "Bulk B2B domain enrichment: contacts, tech stack, ATS hiring and buying-intent signals plus live MX, SPF, DKIM, DMARC, BIMI and MTA-STS checks.",
+  "categories": ["LEAD_GENERATION", "BUSINESS", "MCP_SERVERS"],
+  "github_repo": "velagridlabs/b2b-contact-mx-enricher",
+  "ppe_event": {
+    "domain-enriched": {
+      "eventTitle": "Domain enriched",
+      "eventDescription": "One B2B domain successfully enriched and delivered (status enriched), regardless of pages crawled. Invalid, blocked, unreachable and failed domains are free.",
+      "eventPriceUsd": 0.002
+    }
+  },
+  "monetization_notes": [
+    "Remove the synthetic 'apify-default-dataset-item' event: with it enabled, free failed rows would be billed.",
+    "If the price changes, update the README pricing table to match."
+  ],
+  "environment_variables": [],
+  "default_run_options": {
+    "build": "latest",
+    "memoryMbytes": 512,
+    "timeoutSecs": 3600
+  },
+  "test_input": {
+    "domains": ["apify.com", "this-domain-does-not-exist-velagrid.invalid"],
+    "domainsText": "linear.app, https://www.apify.com/\nlocalhost; 169.254.169.254",
+    "maxPagesPerDomain": 3
+  },
+  "expected_test_result": "status SUCCEEDED; enriched rows for apify.com and linear.app (apify.com deduplicated); one failed row for the .invalid domain; localhost and the metadata IP are rejected from domainsText; domain-enriched charged only for enriched rows."
+}

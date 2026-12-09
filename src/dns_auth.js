@@ -113,8 +113,9 @@ async function lookupRecords(query, timeoutMs) {
     let timer;
     try {
         const timeout = new Promise((resolve) => {
+            // Deliberately ref'd: the timer is always cleared in `finally`, and it must keep the event
+            // loop alive so a never-settling resolver still resolves to `null` after `timeoutMs`
             timer = setTimeout(() => resolve(null), timeoutMs);
-            if (typeof timer.unref === 'function') timer.unref();
         });
         const lookup = (async () => query())()
             .catch((err) => (NO_RECORD_CODES.has(err?.code) ? [] : null));
@@ -329,6 +330,199 @@ export function isRoleEmail(email) {
     return ROLE_LOCAL_PARTS.has(compacted);
 }
 
+/** Common DKIM selectors probed for `<selector>._domainkey.<domain>`. */
+export const COMMON_DKIM_SELECTORS = Object.freeze(['google', 'selector1', 'selector2', 's1', 'hs1', 'k1']);
+
+// Extra deliverability lookups (BIMI, MTA-STS, DKIM) run with bounded concurrency
+const MAX_EXTRA_DNS_CONCURRENCY = 6;
+const MAX_TXT_RECORD_LENGTH = 4_096;
+const MAX_BIMI_URL_LENGTH = 2_048;
+
+/**
+ * Flatten raw TXT records (string[][] from dns.resolveTxt or string[]) into bounded strings.
+ * @param {Array<string | string[]>} rawTxtRecords
+ * @returns {string[]}
+ */
+function flattenTxt(rawTxtRecords) {
+    if (!Array.isArray(rawTxtRecords)) return [];
+    return rawTxtRecords
+        .map((entry) => (Array.isArray(entry) ? entry.join('') : String(entry ?? '')).trim())
+        .filter((txt) => txt.length > 0 && txt.length <= MAX_TXT_RECORD_LENGTH);
+}
+
+/**
+ * Split a `tag=value; tag=value` record into a lowercase-keyed map (first occurrence wins).
+ * @param {string} record
+ * @returns {Map<string, string>}
+ */
+function parseTagValueRecord(record) {
+    const tags = new Map();
+    for (const part of record.split(';')) {
+        const eqIdx = part.indexOf('=');
+        if (eqIdx === -1) continue;
+        const key = part.slice(0, eqIdx).trim().toLowerCase();
+        const val = part.slice(eqIdx + 1).trim();
+        if (key && !tags.has(key)) tags.set(key, val);
+    }
+    return tags;
+}
+
+/**
+ * Accept only well-formed https URLs (BIMI logo/VMC locations); these are reported, never fetched.
+ * @param {string | undefined} raw
+ * @returns {string | null}
+ */
+function sanitizeHttpsUrl(raw) {
+    if (!raw || raw.length > MAX_BIMI_URL_LENGTH) return null;
+    try {
+        const url = new URL(raw);
+        if (url.protocol !== 'https:' || url.username || url.password) return null;
+        return url.href;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Parse TXT records from `default._bimi.<domain>` (BIMI).
+ * @param {Array<string | string[]>} rawTxtRecords
+ * @returns {{ hasBimi: boolean, bimiRecord: string | null, bimiLogoUrl: string | null, bimiHasVmc: boolean, bimiVmcUrl: string | null }}
+ */
+export function parseBimiRecords(rawTxtRecords) {
+    const none = { hasBimi: false, bimiRecord: null, bimiLogoUrl: null, bimiHasVmc: false, bimiVmcUrl: null };
+    const record = flattenTxt(rawTxtRecords).find((txt) => /^v=BIMI1(?:\s*;|\s*$)/i.test(txt));
+    if (!record) return none;
+    const tags = parseTagValueRecord(record);
+    const vmcUrl = sanitizeHttpsUrl(tags.get('a'));
+    return {
+        hasBimi: true,
+        bimiRecord: record,
+        bimiLogoUrl: sanitizeHttpsUrl(tags.get('l')),
+        bimiHasVmc: vmcUrl !== null,
+        bimiVmcUrl: vmcUrl,
+    };
+}
+
+/**
+ * Parse TXT records from `_mta-sts.<domain>` (MTA-STS).
+ * @param {Array<string | string[]>} rawTxtRecords
+ * @returns {{ hasMtaSts: boolean, mtaStsId: string | null, mtaStsRecord: string | null }}
+ */
+export function parseMtaStsRecords(rawTxtRecords) {
+    const none = { hasMtaSts: false, mtaStsId: null, mtaStsRecord: null };
+    const record = flattenTxt(rawTxtRecords).find((txt) => /^v=STSv1(?:\s*;|\s*$)/i.test(txt));
+    if (!record) return none;
+    const id = parseTagValueRecord(record).get('id');
+    return {
+        hasMtaSts: true,
+        mtaStsId: id && /^[A-Za-z0-9]{1,32}$/.test(id) ? id : null,
+        mtaStsRecord: record,
+    };
+}
+
+/**
+ * Whether TXT records at `<selector>._domainkey.<domain>` hold a live DKIM public key.
+ * A revoked key (`p=` empty) is not counted as found.
+ * @param {Array<string | string[]>} rawTxtRecords
+ * @returns {boolean}
+ */
+export function hasDkimKeyRecord(rawTxtRecords) {
+    return flattenTxt(rawTxtRecords).some((txt) => {
+        const tags = parseTagValueRecord(txt);
+        const version = tags.get('v');
+        if (version !== undefined && version.toUpperCase() !== 'DKIM1') return false;
+        return (tags.get('p') ?? '').length > 0;
+    });
+}
+
+/**
+ * Run async tasks with a fixed concurrency cap, preserving result order.
+ * @template T
+ * @param {Array<() => Promise<T>>} tasks
+ * @param {number} limit
+ * @returns {Promise<T[]>}
+ */
+async function runBounded(tasks, limit) {
+    const results = new Array(tasks.length);
+    let next = 0;
+    const worker = async () => {
+        while (next < tasks.length) {
+            const idx = next++;
+            results[idx] = await tasks[idx]();
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, worker));
+    return results;
+}
+
+/**
+ * Probe one DKIM selector via TXT, then CNAME (Microsoft 365 / HubSpot style delegation).
+ * @returns {Promise<boolean | null>} `true` found, `false` authoritatively missing, `null` lookup failed
+ */
+async function probeDkimSelector(resolver, domain, selector, timeoutMs) {
+    const name = `${selector}._domainkey.${domain}`;
+    const txt = await lookupRecords(() => resolver.resolveTxt(name), timeoutMs);
+    if (txt !== null && hasDkimKeyRecord(txt)) return true;
+
+    if (typeof resolver.resolveCname !== 'function') return txt === null ? null : false;
+    const cname = await lookupRecords(() => resolver.resolveCname(name), timeoutMs);
+    if (cname !== null && Array.isArray(cname) && cname.some((c) => String(c ?? '').trim().length > 0)) {
+        return true;
+    }
+    return txt === null && cname === null ? null : false;
+}
+
+/**
+ * Live BIMI, MTA-STS and common-DKIM-selector checks with strict per-query timeouts and bounded
+ * concurrency. Lookup failures (timeout, SERVFAIL, refused...) yield `null`, never an exception.
+ *
+ * @param {string} domain
+ * @param {{ resolveTxt: (d: string) => Promise<any[]>, resolveCname?: (d: string) => Promise<string[]> }} resolver
+ * @param {number} timeoutMs
+ */
+async function checkDeliverabilityRecords(domain, resolver, timeoutMs) {
+    const tasks = [
+        () => lookupRecords(() => resolver.resolveTxt(`default._bimi.${domain}`), timeoutMs),
+        () => lookupRecords(() => resolver.resolveTxt(`_mta-sts.${domain}`), timeoutMs),
+        ...COMMON_DKIM_SELECTORS.map((selector) => () => probeDkimSelector(resolver, domain, selector, timeoutMs)),
+    ];
+    const [rawBimi, rawMtaSts, ...dkimProbes] = await runBounded(tasks, MAX_EXTRA_DNS_CONCURRENCY);
+    return { rawBimi, rawMtaSts, dkimProbes };
+}
+
+/**
+ * Summarize deliverability probe results (null-on-error semantics).
+ */
+function summarizeDeliverability({ rawBimi, rawMtaSts, dkimProbes }) {
+    const bimi = rawBimi === null
+        ? { hasBimi: null, bimiRecord: null, bimiLogoUrl: null, bimiHasVmc: null, bimiVmcUrl: null }
+        : parseBimiRecords(rawBimi);
+    const mtaSts = rawMtaSts === null
+        ? { hasMtaSts: null, mtaStsId: null, mtaStsRecord: null }
+        : parseMtaStsRecords(rawMtaSts);
+
+    const dkimSelectorsFound = COMMON_DKIM_SELECTORS.filter((_, i) => dkimProbes[i] === true);
+    let hasDkim;
+    if (dkimSelectorsFound.length > 0) hasDkim = true;
+    else if (dkimProbes.length > 0 && dkimProbes.every((r) => r === null)) hasDkim = null;
+    else hasDkim = false;
+
+    return { ...bimi, ...mtaSts, hasDkim, dkimSelectorsFound };
+}
+
+const EMPTY_DELIVERABILITY = Object.freeze({
+    hasBimi: false,
+    bimiRecord: null,
+    bimiLogoUrl: null,
+    bimiHasVmc: false,
+    bimiVmcUrl: null,
+    hasMtaSts: false,
+    mtaStsId: null,
+    mtaStsRecord: null,
+    hasDkim: false,
+    dkimSelectorsFound: [],
+});
+
 /**
  * Create a bounded in-memory DNS cache (stores in-flight promises to deduplicate concurrent lookups).
  */
@@ -352,14 +546,20 @@ export function createDnsCache() {
 const defaultResolver = {
     resolveMx: (domain) => dns.resolveMx(domain),
     resolveTxt: (domain) => dns.resolveTxt(domain),
+    resolveCname: (domain) => dns.resolveCname(domain),
 };
 
 /**
- * Perform live MX, SPF, and DMARC checks for a domain with caching and a 3s timeout per query.
+ * Perform live MX, SPF, DMARC, BIMI, MTA-STS and common-DKIM-selector checks for a domain with
+ * caching and a 3s timeout per query. Failed lookups report `null`, never throw.
  *
  * @param {string} rawDomain
  * @param {{
- *   resolver?: { resolveMx: (d: string) => Promise<any[]>, resolveTxt: (d: string) => Promise<any[]> },
+ *   resolver?: {
+ *     resolveMx: (d: string) => Promise<any[]>,
+ *     resolveTxt: (d: string) => Promise<any[]>,
+ *     resolveCname?: (d: string) => Promise<string[]>,
+ *   },
  *   timeoutMs?: number,
  *   cache?: ReturnType<typeof createDnsCache>,
  * }} [options]
@@ -386,6 +586,8 @@ export async function checkDomainDnsAuth(rawDomain, options = {}) {
             dmarcPct: null,
             hasRua: false,
             dmarcRecord: null,
+            ...EMPTY_DELIVERABILITY,
+            dkimSelectorsFound: [],
         };
     }
 
@@ -396,10 +598,11 @@ export async function checkDomainDnsAuth(rawDomain, options = {}) {
     }
 
     const work = (async () => {
-        const [rawMx, rawTxt, rawDmarcTxt] = await Promise.all([
+        const [rawMx, rawTxt, rawDmarcTxt, deliverabilityRaw] = await Promise.all([
             lookupRecords(() => resolver.resolveMx(domain), timeoutMs),
             lookupRecords(() => resolver.resolveTxt(domain), timeoutMs),
             lookupRecords(() => resolver.resolveTxt(`_dmarc.${domain}`), timeoutMs),
+            checkDeliverabilityRecords(domain, resolver, timeoutMs),
         ]);
 
         const spf = parseSpfRecords(rawTxt ?? []);
@@ -412,6 +615,7 @@ export async function checkDomainDnsAuth(rawDomain, options = {}) {
             ...summarizeMx(rawMx),
             ...spf,
             ...dmarc,
+            ...summarizeDeliverability(deliverabilityRaw),
         };
     })();
 

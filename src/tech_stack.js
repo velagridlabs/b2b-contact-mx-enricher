@@ -620,6 +620,42 @@ export const TECH_SIGNATURES = [
     },
 ];
 
+
+/**
+ * Applicant-tracking-system (ATS) signatures: a reliable B2B hiring-intent signal.
+ * `urls` match script/link/anchor/iframe URLs only (never prose), `html` matches embed markers.
+ * Every pattern is literal-anchored with no unbounded wildcards (URLs are capped before matching).
+ */
+export const ATS_SIGNATURES = [
+    {
+        name: 'Greenhouse',
+        category: 'hiring_ats',
+        urls: [/\/\/(?:boards|job-boards)(?:\.eu)?\.greenhouse\.io(?=[/:?#]|$)/i],
+        html: [/\bgrnhse_app\b/i],
+    },
+    {
+        name: 'Lever',
+        category: 'hiring_ats',
+        urls: [/\/\/(?:jobs|api)(?:\.eu)?\.lever\.co(?=[/:?#]|$)/i],
+    },
+    {
+        name: 'Ashby',
+        category: 'hiring_ats',
+        urls: [/\/\/jobs\.ashbyhq\.com(?=[/:?#]|$)/i],
+        html: [/\bashby_embed\b/i],
+    },
+    {
+        name: 'Workable',
+        category: 'hiring_ats',
+        urls: [/\/\/apply\.workable\.com(?=[/:?#]|$)/i, /\/\/(?:[a-z0-9-]{1,63}\.){1,2}workable\.com\/j\//i],
+    },
+    {
+        name: 'BambooHR',
+        category: 'hiring_ats',
+        urls: [/\/\/(?:[a-z0-9-]{1,63}\.){0,2}bamboohr\.com\/(?:careers|jobs)(?=[/?#]|$)/i],
+    },
+];
+
 /**
  * Detect B2B technologies from a single page's HTML, HTTP response headers, and optional Cheerio instance.
  *
@@ -631,6 +667,35 @@ export const TECH_SIGNATURES = [
  * @returns {Array<{ name: string, category: string }>}
  */
 export function detectTechStack({ html = '', headers = {}, $ = null } = {}) {
+    return matchSignatures(TECH_SIGNATURES, { html, headers, $ });
+}
+
+/**
+ * Detect the applicant-tracking system(s) behind a careers page from a page's scripts, links,
+ * iframes and embed markers. Independent of the (optional) full tech-stack detection.
+ *
+ * @param {{ html?: string, $?: import('cheerio').CheerioAPI | null }} input
+ * @returns {string[]} sorted ATS platform names
+ */
+export function detectAtsPlatforms({ html = '', $ = null } = {}) {
+    return matchSignatures(ATS_SIGNATURES, { html, headers: {}, $ })
+        .map((d) => d.name)
+        .sort((a, b) => a.localeCompare(b));
+}
+
+// ATS signatures are part of the regular tech stack too (category `hiring_ats`)
+TECH_SIGNATURES.push(...ATS_SIGNATURES);
+
+const MAX_COLLECTED_URLS = 3_000;
+const MAX_COLLECTED_URL_LENGTH = 2_048;
+
+/**
+ * Match a signature list against a page. Collected URLs are bounded in count and length.
+ * @param {typeof TECH_SIGNATURES} signatures
+ * @param {{ html: string, headers: Record<string, any>, $: import('cheerio').CheerioAPI | null }} page
+ * @returns {Array<{ name: string, category: string }>}
+ */
+function matchSignatures(signatures, { html, headers, $ }) {
     const normalizedHeaders = {};
     for (const [k, v] of Object.entries(headers || {})) {
         normalizedHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v ?? '');
@@ -640,17 +705,28 @@ export function detectTechStack({ html = '', headers = {}, $ = null } = {}) {
 
     const scriptSrcs = [];
     const linkHrefs = [];
+    const pageUrls = []; // script src, link href, anchor href, iframe src (for `urls` signatures)
     const metaGenerators = [];
+
+    const collect = (list, value) => {
+        if (value && list.length < MAX_COLLECTED_URLS) {
+            list.push(value.length > MAX_COLLECTED_URL_LENGTH ? value.slice(0, MAX_COLLECTED_URL_LENGTH) : value);
+        }
+    };
 
     if (doc) {
         doc('script[src]').each((_, el) => {
             const src = doc(el).attr('src');
-            if (src) scriptSrcs.push(src);
+            collect(scriptSrcs, src);
+            collect(pageUrls, src);
         });
         doc('link[href]').each((_, el) => {
             const href = doc(el).attr('href');
-            if (href) linkHrefs.push(href);
+            collect(linkHrefs, href);
+            collect(pageUrls, href);
         });
+        doc('a[href]').each((_, el) => collect(pageUrls, doc(el).attr('href')));
+        doc('iframe[src]').each((_, el) => collect(pageUrls, doc(el).attr('src')));
         doc('meta[name="generator" i]').each((_, el) => {
             const content = doc(el).attr('content');
             if (content) metaGenerators.push(content);
@@ -660,7 +736,7 @@ export function detectTechStack({ html = '', headers = {}, $ = null } = {}) {
     const detected = [];
     const seen = new Set();
 
-    for (const sig of TECH_SIGNATURES) {
+    for (const sig of signatures) {
         if (seen.has(sig.name)) continue;
 
         let matched = false;
@@ -685,6 +761,10 @@ export function detectTechStack({ html = '', headers = {}, $ = null } = {}) {
 
         if (!matched && sig.links && linkHrefs.length > 0) {
             matched = sig.links.some((re) => linkHrefs.some((href) => re.test(href)));
+        }
+
+        if (!matched && sig.urls && pageUrls.length > 0) {
+            matched = sig.urls.some((re) => pageUrls.some((u) => re.test(u)));
         }
 
         if (!matched && sig.selectors && doc) {

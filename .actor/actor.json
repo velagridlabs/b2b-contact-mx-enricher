@@ -2,7 +2,7 @@
   "actorSpecification": 1,
   "name": "b2b-contact-mx-enricher",
   "title": "B2B Website Contact, Tech Stack & MX/SPF/DMARC Enricher",
-  "description": "Enrich B2B domains with verified emails, phones, social profiles, 90+ B2B tech signatures, live MX/SPF/DMARC email provider checks, and AI/GEO readiness (llms.txt, robots.txt, sitemap.xml). Predictable per-domain Pay-per-Event pricing ($0.002/domain) by VelaGrid Labs.",
+  "description": "Enrich B2B domains with verified emails, phones, socials, 100 tech signatures, hiring ATS and pricing/careers/security intent signals, and live MX/SPF/DKIM/DMARC/BIMI/MTA-STS deliverability checks. Predictable per-domain Pay-per-Event pricing ($0.002/domain) by VelaGrid Labs.",
   "version": "1.0",
   "buildTag": "latest",
   "input": "./input_schema.json",
