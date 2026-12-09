@@ -9,6 +9,26 @@ import { normalizeTargetDomain } from './ssrf.js';
 export const CHARGE_EVENT_NAME = 'domain-enriched';
 
 /**
+ * Push one record, retrying transient platform errors (e.g. API timeouts) so a billed row is
+ * never silently lost. Throws the last error after `attempts` tries.
+ */
+export async function pushWithRetry(pushDataFn, record, { attempts = 3, baseDelayMs = 1000 } = {}) {
+    let lastErr;
+    for (let i = 1; i <= attempts; i += 1) {
+        try {
+            return await pushDataFn(record);
+        } catch (err) {
+            lastErr = err;
+            if (i < attempts) {
+                log.warning(`pushData failed (attempt ${i}/${attempts}): ${err?.message || err}; retrying.`);
+                await new Promise((r) => { setTimeout(r, baseDelayMs * i); });
+            }
+        }
+    }
+    throw lastErr;
+}
+
+/**
  * Clamp an integer input value to [min, max] with a fallback default.
  * @param {unknown} val
  * @param {number} min
@@ -311,10 +331,19 @@ export async function runEnrichmentPipeline({
                 break;
             }
 
-            const chargeResult = await chargeFn({
-                eventName: CHARGE_EVENT_NAME,
-                count: 1,
-            });
+            let chargeResult;
+            try {
+                chargeResult = await chargeFn({
+                    eventName: CHARGE_EVENT_NAME,
+                    count: 1,
+                });
+            } catch (err) {
+                // The platform may have registered the charge before the client call failed
+                // (e.g. an API timeout): deliver the row, mark it done, then fail the run.
+                state.done[inputKey(rawDomain)] = true;
+                await pushWithRetry(pushDataFn, result).catch(() => {});
+                throw err;
+            }
 
             if (chargeResult?.eventChargeLimitReached) {
                 chargeLimitReached = true;
@@ -331,7 +360,8 @@ export async function runEnrichmentPipeline({
             enrichedCount += 1;
             // Mark as billed before pushing: a restart must never charge this domain again
             state.done[inputKey(rawDomain)] = true;
-            await pushDataFn(result);
+            // A billed row must reach the dataset: retry transient platform errors
+            await pushWithRetry(pushDataFn, result);
 
             log.info(
                 `Enriched ${result.domain} | pages=${result.pagesCrawledCount} | emails=${result.emailList.length} | `

@@ -974,7 +974,28 @@ test('Billing: a platform error lets in-flight domains be delivered, then fails 
         },
         pushDataFn: async (item) => { pushed.push(item.domain); },
     }), /charge API down/);
-    assert.deepEqual(pushed, ['slow.io']);
+    // bad.io may have been billed before the charge call failed, so it is still delivered
+    assert.deepEqual(pushed, ['bad.io', 'slow.io']);
+});
+
+test('Billing: a transient pushData failure is retried so a billed domain is not lost', async () => {
+    const pushed = [];
+    let calls = 0;
+    const summary = await runEnrichmentPipeline({
+        input: parseActorInput({ domains: ['a.io'] }),
+        isPayPerEvent: true,
+        getRemainingChargeable: () => 10,
+        enrichFn: async (raw) => enrichedStub(raw),
+        chargeFn: async () => ({ chargedCount: 1, eventChargeLimitReached: false }),
+        pushDataFn: async (item) => {
+            calls += 1;
+            if (calls === 1) throw new Error('timeout of 30000ms exceeded');
+            pushed.push(item.domain);
+        },
+    });
+    assert.equal(calls, 2);
+    assert.deepEqual(pushed, ['a.io']);
+    assert.equal(summary.chargedCount, 1);
 });
 
 test('Billing: empty and non-2xx homepages are failures, never billable', async () => {
