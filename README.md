@@ -24,7 +24,7 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
 | **Email Quality Classification** | **`valid_mx` / `no_mx` / `disposable` / `isRole`** | Raw unverified strings (often image filenames) | Separate verifier |
 | **B2B Tech Stack (100 Signatures)** | **Included** (CRM, Chat, Analytics, CMS, Payments, Auth, Cloud/CDN) | Not included | `$10 / 1k` standalone |
 | **AI / GEO Readiness Signals** | **`/llms.txt`, `/robots.txt` AI bot rules (`GPTBot`, `ClaudeBot`, `PerplexityBot`), `sitemap.xml`** | Not included | Not included |
-| **Operations & Pricing** | **Zero-maintenance hosted pipeline** (flat fee, no proxy add-ons) | Variable crawl & proxy surcharges | Multiple API keys & rate limits |
+| **Operations & Pricing** | **Zero-maintenance hosted pipeline** (flat per-domain fee, no hidden add-ons) | Variable per-page crawl surcharges | Multiple API keys & rate limits |
 
 ---
 
