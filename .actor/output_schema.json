@@ -1,0 +1,19 @@
+{
+  "actorOutputSchemaVersion": 1,
+  "title": "B2B Website Contact, Tech Stack & MX/SPF/DMARC Enricher Output",
+  "description": "Enriched B2B domain records stored in the default dataset and a JSON run summary stored in the default key-value store.",
+  "properties": {
+    "overview": {
+      "type": "string",
+      "title": "Enriched B2B Domains",
+      "description": "Default dataset items containing one enriched record per input domain with verified emails, phones, social profiles, 90+ tech stack detections, live MX/SPF/DMARC authentication, and AI/GEO readiness.",
+      "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
+    },
+    "runSummary": {
+      "type": "string",
+      "title": "Run Summary",
+      "description": "JSON summary of the enrichment run (input counts, deduplication, enriched/failed/charged counts, budget status, and duration) stored under RUN_SUMMARY in the default key-value store.",
+      "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/RUN_SUMMARY"
+    }
+  }
+}
