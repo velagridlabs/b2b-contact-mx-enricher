@@ -1,7 +1,7 @@
 {
   "name": "b2b-contact-mx-enricher",
   "title": "B2B Website Contact, Tech Stack & MX/SPF/DMARC Enricher",
-  "description": "Enrich B2B domains with verified emails, phones, socials, 100 tech signatures, hiring ATS and pricing/careers/security intent signals, and live MX/SPF/DKIM/DMARC/BIMI/MTA-STS deliverability checks. Failed and invalid domains are free.",
+  "description": "Enrich B2B domains with verified emails, phones, socials, 100 tech signatures, hiring ATS and pricing/careers/security intent signals, and live MX/SPF/DKIM/DMARC/BIMI/MTA-STS deliverability checks. Billed only for domains that return contact data; failed, blocked, parked and contact-less domains are free.",
   "seoTitle": "B2B Contact Enricher: Emails, Tech Stack, Hiring & DKIM/DMARC",
   "seoDescription": "Bulk B2B domain enrichment: contacts, tech stack, ATS hiring and buying-intent signals plus live MX, SPF, DKIM, DMARC, BIMI and MTA-STS checks.",
   "categories": ["LEAD_GENERATION", "BUSINESS", "MCP_SERVERS"],
@@ -9,13 +9,14 @@
   "ppe_event": {
     "domain-enriched": {
       "eventTitle": "Domain enriched",
-      "eventDescription": "One B2B domain successfully enriched and delivered (status enriched), regardless of pages crawled. Invalid, blocked, unreachable and failed domains are free.",
+      "eventDescription": "One B2B domain enriched and delivered with at least one email, phone or social profile (status enriched), regardless of pages crawled. Free (never charged): invalid, unreachable and failed domains, bot-challenge pages (blocked_challenge), parked or for-sale domains (parked_domain), hosting placeholders / coming-soon / maintenance pages (placeholder_page) and reachable sites with no contact data (no_contact_data).",
       "eventPriceUsd": 0.002
     }
   },
   "monetization_notes": [
     "Remove the synthetic 'apify-default-dataset-item' event: with it enabled, free failed rows would be billed.",
-    "If the price changes, update the README pricing table to match."
+    "If the price changes, update the README pricing table to match.",
+    "Default run options must be applied on the Actor via PUT /v2/acts/{actorId} defaultRunOptions (timeoutSecs 3600): the 2026-12-09 benchmark ran at the platform's 300 s default and left 51/252 domains unprocessed. At the default concurrency of 10 a 3600 s run holds well over 1,000 domains."
   ],
   "environment_variables": [],
   "default_run_options": {
@@ -28,5 +29,5 @@
     "domainsText": "linear.app, https://www.apify.com/\nlocalhost; 169.254.169.254",
     "maxPagesPerDomain": 3
   },
-  "expected_test_result": "status SUCCEEDED; enriched rows for apify.com and linear.app (apify.com deduplicated); one failed row for the .invalid domain; localhost and the metadata IP are rejected from domainsText; domain-enriched charged only for enriched rows."
+  "expected_test_result": "status SUCCEEDED; rows for apify.com and linear.app (apify.com deduplicated), billed only if they return an email, phone or social profile (status enriched), otherwise delivered free as no_contact_data; one failed row for the .invalid domain; localhost and the metadata IP are rejected from domainsText; domain-enriched charged only for enriched rows."
 }

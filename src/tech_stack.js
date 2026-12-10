@@ -169,8 +169,18 @@ export const TECH_SIGNATURES = [
     {
         name: 'Google Analytics 4',
         category: 'analytics',
-        scripts: [/googletagmanager\.com\/gtag\/js\?[^"']{0,300}id=G-[A-Z0-9]+/i],
-        html: [/gtag\(\s*['"]config['"]\s*,\s*['"]G-[A-Z0-9]{6,}['"]/i, /googletagmanager\.com\/gtag\/js\?id=G-[A-Z0-9]+/i],
+        // gtag.js loaded for a G- measurement ID, directly or through a first-party / server-side proxy
+        scripts: [/\/gtag\/js\?[^"']{0,300}id=G-[A-Z0-9]{4,}/i],
+        html: [
+            /gtag\(\s*['"`]config['"`]\s*,\s*['"`]G-[A-Z0-9]{4,}['"`]/i,
+            /\/gtag\/js\?(?:[^"'\s<>]{0,200}?(?:&amp;|&))?id=G-[A-Z0-9]{4,}/i,
+            /["'](?:measurementId|measurement_id|ga4_measurement_id|ga4MeasurementId|ga4_id|ga4Id|gaMeasurementId|GA_MEASUREMENT_ID|ga4|send_to)["']?\s*[:=]\s*["'`]G-[A-Z0-9]{4,}["'`]/,
+            /\b(?:GA_MEASUREMENT_ID|GA4_ID|ga4MeasurementId|measurementId)\s*[:=]\s*["'`]G-[A-Z0-9]{4,}["'`]/,
+            /__gtagTracker\s*\(\s*['"]config['"]\s*,\s*['"]G-/i,
+            /googlesitekit[^"'<>]{0,40}["'][^"'<>]{0,200}["']G-[A-Z0-9]{6,12}["']/i,
+        ],
+        // A bare `"G-XXXXXXXXXX"` literal inside an inline analytics script (dataLayer / gtag config objects)
+        inlineScripts: [{ require: /\b(?:gtag|dataLayer|google_tag|googletagmanager|analytics|measurement)\b/i, match: /["'`]G-(?=[A-Z0-9]{8,12}["'`])(?=[A-Z]{0,11}\d)[A-Z0-9]{8,12}["'`]/ }],
     },
     {
         name: 'Google Tag Manager',
@@ -601,6 +611,12 @@ export const TECH_SIGNATURES = [
         html: [/fbq\(\s*['"]init['"]/i],
     },
     {
+        name: 'TikTok Pixel',
+        category: 'growth_tools',
+        scripts: [/analytics\.tiktok\.com\/i18n\/pixel/i],
+        html: [/ttq\.load\(\s*['"][A-Z0-9]{10,}['"]/i],
+    },
+    {
         name: 'Google Ads',
         category: 'growth_tools',
         scripts: [/googleadservices\.com\/pagead\/conversion/i, /googletagmanager\.com\/gtag\/js\?[^"']{0,300}id=AW-/i],
@@ -687,6 +703,7 @@ export function detectAtsPlatforms({ html = '', $ = null } = {}) {
 TECH_SIGNATURES.push(...ATS_SIGNATURES);
 
 const MAX_COLLECTED_URLS = 3_000;
+const MAX_INLINE_SCRIPT_CHARS = 1_000_000;
 const MAX_COLLECTED_URL_LENGTH = 2_048;
 
 /**
@@ -707,6 +724,7 @@ function matchSignatures(signatures, { html, headers, $ }) {
     const linkHrefs = [];
     const pageUrls = []; // script src, link href, anchor href, iframe src (for `urls` signatures)
     const metaGenerators = [];
+    const inlineScripts = [];
 
     const collect = (list, value) => {
         if (value && list.length < MAX_COLLECTED_URLS) {
@@ -727,6 +745,16 @@ function matchSignatures(signatures, { html, headers, $ }) {
         });
         doc('a[href]').each((_, el) => collect(pageUrls, doc(el).attr('href')));
         doc('iframe[src]').each((_, el) => collect(pageUrls, doc(el).attr('src')));
+        if (signatures.some((sig) => sig.inlineScripts)) {
+            let budget = MAX_INLINE_SCRIPT_CHARS;
+            doc('script:not([src])').each((_, el) => {
+                if (budget <= 0) return false;
+                const text = doc(el).text().slice(0, Math.min(budget, MAX_INLINE_SCRIPT_CHARS));
+                budget -= text.length;
+                if (text) inlineScripts.push(text);
+                return undefined;
+            });
+        }
         doc('meta[name="generator" i]').each((_, el) => {
             const content = doc(el).attr('content');
             if (content) metaGenerators.push(content);
@@ -775,6 +803,10 @@ function matchSignatures(signatures, { html, headers, $ }) {
             matched = sig.html.some((re) => re.test(html));
         }
 
+        if (!matched && sig.inlineScripts && inlineScripts.length > 0) {
+            matched = sig.inlineScripts.some(({ require, match }) => inlineScripts.some((code) => require.test(code) && match.test(code)));
+        }
+
         if (matched) {
             seen.add(sig.name);
             detected.push({ name: sig.name, category: sig.category });
@@ -811,4 +843,143 @@ export function mergeTechDetections(detectionLists) {
     }
 
     return { techStack, techStackByCategory };
+}
+
+// =============================================================================================
+// Tag-manager containers (Google Tag Manager `GTM-` and Google tag `GT-` / `G-` / `AW-`)
+// =============================================================================================
+
+/**
+ * Most analytics and ad pixels are not in a site's HTML: they are injected by Google Tag Manager.
+ * In the 2026-12-09 field benchmark GA4 was missed on 64/81 sites, Meta Pixel on 17/22, Clarity on
+ * 16/16 and LinkedIn Insight on 13/16 for that reason. The public container script
+ * (`googletagmanager.com/gtm.js?id=GTM-...`) lists every tag it injects, so reading it (one cached
+ * request per container) recovers those detections without running JavaScript.
+ */
+export const TAG_MANAGER_HOST = 'https://www.googletagmanager.com';
+export const MAX_TAG_CONTAINERS_PER_DOMAIN = 2;
+export const MAX_TAG_CONTAINER_BYTES = 2 * 1024 * 1024;
+
+const GTM_ID_RE = /\bGTM-[A-Z0-9]{4,10}\b/g;
+const GOOGLE_TAG_ID_RE = /googletagmanager\.com\/gtag\/js\?(?:[^"'\s<>]{0,200}?(?:&amp;|&))?id=(GT-[A-Z0-9]{4,12}|AW-\d{6,12}|DC-[A-Z0-9]{4,12})/gi;
+
+/**
+ * Container IDs referenced by a page: GTM containers first, then Google tags whose configuration
+ * may hold a GA4 destination (`GT-`, `AW-`). Bounded and deduplicated.
+ * @param {string} html
+ * @returns {string[]}
+ */
+export function extractTagManagerIds(html) {
+    const source = String(html || '').slice(0, MAX_TAG_CONTAINER_BYTES);
+    const ids = [];
+    const add = (id) => {
+        if (id && !ids.includes(id) && ids.length < 8) ids.push(id);
+    };
+    for (const m of source.matchAll(GTM_ID_RE)) add(m[0].toUpperCase());
+    for (const m of source.matchAll(GOOGLE_TAG_ID_RE)) add(m[1].toUpperCase());
+    return ids;
+}
+
+/**
+ * Public container URL for a tag ID.
+ * @param {string} id
+ */
+export function tagContainerUrl(id) {
+    return id.startsWith('GTM-')
+        ? `${TAG_MANAGER_HOST}/gtm.js?id=${encodeURIComponent(id)}`
+        : `${TAG_MANAGER_HOST}/gtag/js?id=${encodeURIComponent(id)}`;
+}
+
+/** Signatures recognised inside a container (tag templates and custom-HTML payloads). */
+const CONTAINER_SIGNATURES = [
+    {
+        name: 'Google Analytics 4',
+        category: 'analytics',
+        res: [
+            /"function"\s*:\s*"__gaawc"/,
+            /"function"\s*:\s*"__gaawe"/,
+            /"vtp_measurementId(?:Override)?"\s*:\s*"G-[A-Z0-9]{4,}/,
+            /"vtp_tagId"\s*:\s*"G-[A-Z0-9]{4,}/,
+            /["']G-(?=[A-Z0-9]{8,12}["'])(?=[A-Z]{0,11}\d)[A-Z0-9]{8,12}["']/,
+        ],
+    },
+    { name: 'Google Ads', category: 'growth_tools', res: [/"function"\s*:\s*"__awct"/, /"vtp_conversionId"\s*:\s*"\d{6,}/, /["']AW-\d{6,12}["']/] },
+    { name: 'Meta Pixel', category: 'growth_tools', res: [/connect\.facebook\.net\/[^"'\s]{0,200}\/fbevents\.js/i, /fbq\(\s*['"]init['"]/i, /"function"\s*:\s*"__cvt_[^"]{0,40}"[\s\S]{0,400}?facebook/i] },
+    { name: 'Microsoft Clarity', category: 'analytics', res: [/clarity\.ms\/tag\//i, /"function"\s*:\s*"__cvt_[^"]{0,40}"[\s\S]{0,400}?"vtp_clarityId"/i] },
+    { name: 'LinkedIn Insight Tag', category: 'growth_tools', res: [/snap\.licdn\.com\/li\.lms-analytics/i, /_linkedin_partner_id\s*=/i, /"function"\s*:\s*"__bzi"/] },
+    { name: 'Hotjar', category: 'analytics', res: [/static\.hotjar\.com/i, /"function"\s*:\s*"__hjtc"/, /_hjSettings\b/] },
+    { name: 'HubSpot', category: 'crm_marketing', res: [/js\.hs-scripts\.com/i, /js\.hs-analytics\.net/i, /js\.hsforms\.net/i] },
+    { name: 'OneTrust', category: 'growth_tools', res: [/cdn\.cookielaw\.org/i, /optanon/i] },
+    { name: 'Cookiebot', category: 'growth_tools', res: [/consent\.cookiebot\.com/i] },
+    { name: 'TikTok Pixel', category: 'growth_tools', res: [/analytics\.tiktok\.com\/i18n\/pixel/i, /ttq\.load\(/] },
+];
+
+/**
+ * Detect technologies configured inside a GTM / Google tag container script.
+ * The container is JSON-in-JS with escaped HTML (`\u003cscript\u003e`, `\/`), unescaped first.
+ * @param {string} containerJs
+ * @returns {Array<{ name: string, category: string }>}
+ */
+export function scanTagManagerContainer(containerJs) {
+    if (!containerJs || typeof containerJs !== 'string') return [];
+    const text = containerJs.slice(0, MAX_TAG_CONTAINER_BYTES)
+        .replace(/\\\//g, '/')
+        .replace(/\\u003c/gi, '<')
+        .replace(/\\u003e/gi, '>')
+        .replace(/\\u0026/gi, '&')
+        .replace(/\\x3c/gi, '<')
+        .replace(/\\x3e/gi, '>')
+        .replace(/\\"/g, '"');
+    const detected = [];
+    for (const sig of CONTAINER_SIGNATURES) {
+        if (sig.res.some((re) => re.test(text))) detected.push({ name: sig.name, category: sig.category });
+    }
+    return detected;
+}
+
+/**
+ * Run-wide cache of container scans (container ID -> Promise of detections), bounded.
+ */
+export function createTagContainerCache(maxEntries = 2_000) {
+    /** @type {Map<string, Promise<Array<{ name: string, category: string }>>>} */
+    const map = new Map();
+    return {
+        get: (id) => map.get(id),
+        set: (id, promise) => {
+            if (map.size >= maxEntries) map.delete(map.keys().next().value);
+            map.set(id, promise);
+        },
+        size: () => map.size,
+    };
+}
+
+/**
+ * Fetch and scan up to `MAX_TAG_CONTAINERS_PER_DOMAIN` containers referenced by a page. Never
+ * throws: a failed or blocked container fetch simply adds nothing.
+ * @param {string[]} ids
+ * @param {{ fetchFn: Function, timeoutMs?: number, cache?: ReturnType<typeof createTagContainerCache> }} options
+ * @returns {Promise<{ detections: Array<{ name: string, category: string }>, containers: string[] }>}
+ */
+export async function detectViaTagContainers(ids, { fetchFn, timeoutMs = 6_000, cache } = {}) {
+    const chosen = (ids || []).slice(0, MAX_TAG_CONTAINERS_PER_DOMAIN);
+    const scanned = await Promise.all(chosen.map((id) => {
+        const cached = cache?.get(id);
+        if (cached) return cached;
+        const work = (async () => {
+            try {
+                const res = await fetchFn(tagContainerUrl(id), {
+                    timeoutMs: Math.min(timeoutMs, 6_000),
+                    maxBytes: MAX_TAG_CONTAINER_BYTES,
+                    allowedContentTypes: ['javascript', 'ecmascript', 'text/plain'],
+                });
+                if (!res || res.skippedByContentType || res.status < 200 || res.status >= 300) return [];
+                return scanTagManagerContainer(res.body);
+            } catch {
+                return [];
+            }
+        })();
+        cache?.set(id, work);
+        return work;
+    }));
+    return { detections: scanned.flat(), containers: chosen };
 }

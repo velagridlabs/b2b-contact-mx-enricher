@@ -4,6 +4,8 @@ import { pathToFileURL } from 'node:url';
 import { Actor, log } from 'apify';
 import { crawlDomain, buildFailureRecord } from './crawler.js';
 import { createDnsCache } from './dns_auth.js';
+import { createTagContainerCache } from './tech_stack.js';
+import { applyBillingGate } from './quality.js';
 import { normalizeTargetDomain } from './ssrf.js';
 import {
     chargeIdempotencyKey,
@@ -50,6 +52,8 @@ function clampInt(val, min, max, fallback) {
 
 // Bulk `domainsText` bounds: hostile or accidental megabyte pastes must not cause unbounded work
 export const MAX_DOMAINS_TEXT_CHARS = 500_000;
+/** Default parallel domains (benchmark: 232 MB peak and ~8% CPU at 6, so 10 fits the default 512 MB). */
+export const DEFAULT_MAX_CONCURRENCY = 10;
 export const MAX_DOMAINS_TEXT_TOKENS = 20_000;
 export const MAX_DOMAINS_TEXT_DOMAINS = 10_000;
 const MAX_TOKEN_LENGTH = 2_048;
@@ -196,7 +200,7 @@ export function parseActorInput(rawInput) {
         verifyDnsAuth: input.verifyDnsAuth !== false,
         detectTechStack: input.detectTechStack !== false,
         checkAiReadiness: input.checkAiReadiness !== false,
-        maxConcurrency: clampInt(input.maxConcurrency, 1, 20, 6),
+        maxConcurrency: clampInt(input.maxConcurrency, 1, 20, DEFAULT_MAX_CONCURRENCY),
         requestTimeoutMs: clampInt(input.requestTimeoutMs, 3_000, 30_000, 12_000),
     };
 }
@@ -258,6 +262,7 @@ export function normalizeState(raw) {
     for (const field of ['enriched', 'failed', 'charged', 'segments']) {
         if (!Number.isFinite(state[field])) state[field] = 0;
     }
+    if (!state.notBilled || typeof state.notBilled !== 'object' || Array.isArray(state.notBilled)) state.notBilled = {};
     return state;
 }
 
@@ -293,6 +298,8 @@ export function buildRunSummary({
         remainingDomains,
         enrichedCount: state.enriched,
         failedCount: state.failed,
+        // Free rows by status: failed, blocked_challenge, parked_domain, placeholder_page, no_contact_data
+        notBilledByStatus: { ...(state.notBilled ?? {}) },
         chargedCount: state.charged,
         platformChargedEventCount,
         awaitingChargeConfirmation,
@@ -353,6 +360,7 @@ export async function runEnrichmentPipeline({
     const startedAt = Date.now();
     const { items: uniqueInputs } = deduplicateInputs(input.domains);
     const dnsCache = createDnsCache();
+    const tagContainerCache = createTagContainerCache();
     normalizeState(state);
     stats.interrupted = 0;
     stats.chargeLimitReached = false;
@@ -442,6 +450,8 @@ export async function runEnrichmentPipeline({
         }
         state.done[key] = 'failed';
         state.failed += 1;
+        const reason = String(record?.status || 'failed');
+        state.notBilled[reason] = (state.notBilled[reason] ?? 0) + 1;
         await persist();
     };
 
@@ -521,6 +531,7 @@ export async function runEnrichmentPipeline({
                     checkAiReadiness: input.checkAiReadiness,
                     requestTimeoutMs: input.requestTimeoutMs,
                     dnsCache,
+                    tagContainerCache,
                 });
             } catch (err) {
                 result = buildFailureRecord({
@@ -538,9 +549,16 @@ export async function runEnrichmentPipeline({
                 break;
             }
 
-            if (result.status !== 'enriched') {
-                // Invalid, SSRF-blocked, or unreachable domain — DO NOT CHARGE
-                if (result.errorCode !== 'UNEXPECTED_ERROR') {
+            // Customer-value billing gate: only an `enriched` row with an email, phone or social
+            // profile is billable. Anything else (failed, bot challenge, parked, placeholder, no
+            // contact data) is delivered once, free, with an honest status and reason.
+            const gate = applyBillingGate(result);
+            result = gate.record;
+            if (!gate.billable) {
+                // Invalid, SSRF-blocked, unreachable, junk or contact-less domain — DO NOT CHARGE
+                if (result.status !== 'failed') {
+                    log.info(`Not billed: "${rawDomain}" is ${result.status} (${result.errorCode}).`);
+                } else if (result.errorCode !== 'UNEXPECTED_ERROR') {
                     log.warning(`Skipped billing for "${rawDomain}" (${result.errorCode}: ${result.error})`);
                 }
                 await control.track(commitFailure(key, result));

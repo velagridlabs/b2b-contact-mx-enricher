@@ -830,7 +830,7 @@ const htmlResponse = (url, body, extra = {}) => ({
 });
 
 const enrichedStub = (raw) => ({
-    input: raw, domain: raw, status: 'enriched', pagesCrawledCount: 1, emailList: [], emailProvider: null, techStack: [],
+    input: raw, domain: raw, status: 'enriched', pagesCrawledCount: 1, emailList: [`info@${raw}`], emailProvider: null, techStack: [],
 });
 
 test('ReDoS: hostile slashes, robots.txt and tech-signature inputs finish in linear time', async () => {
@@ -1326,6 +1326,7 @@ test('Buying intent: crawlDomain surfaces intent pages, ATS and hiring flags wit
         <a href="https://evil.example/jobs">Evil jobs</a>
         <a href="https://boards.greenhouse.io/acme">Open roles</a>
         <a href="/security">Security</a>
+        <a href="mailto:hello@acme.io">hello@acme.io</a>
     </body></html>`;
     const fetchFn = async (url) => {
         requested.push(url);

@@ -121,7 +121,7 @@ function startSegment(platform, {
             await io(analyzeMs ?? latency(6));
             return failing.has(domain)
                 ? { input: domain, domain, status: 'failed', errorCode: 'DNS_ERROR', error: 'nxdomain' }
-                : { input: domain, domain, status: 'enriched', pagesCrawledCount: 2, emailList: [], techStack: [] };
+                : { input: domain, domain, status: 'enriched', pagesCrawledCount: 2, emailList: [`info@${domain}`], techStack: [] };
         },
         chargeFn: async ({ eventName, count = 1, idempotencyKey }) => {
             if (proc.dead) return hang();

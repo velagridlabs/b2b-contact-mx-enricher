@@ -18,7 +18,7 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
 
 | Capability | VelaGrid B2B Enricher | Legacy Per-Page Contact Scrapers | Separate MX + Tech Stack APIs |
 | :--- | :--- | :--- | :--- |
-| **Pricing Model** | **Flat `$0.002` / enriched domain** (`$2.00 / 1k`) | Unpredictable per-page crawl bills | `$10–$25 / 1k` combined across 3 tools |
+| **Pricing Model** | **Flat `$0.002` / domain that returns contact data** (`$2.00 / 1k`); challenge, parked, placeholder and contact-less domains are free | Unpredictable per-page crawl bills | `$10–$25 / 1k` combined across 3 tools |
 | **Crawl Budget Control** | **5 high-signal pages/domain by default (hard max 8)** (Contact, About, Team, Imprint, Legal — never blogs/pagination) | Crawls hundreds of low-signal blog & archive pages | N/A |
 | **Live MX / SPF / DMARC + Provider** | **Included** (Google Workspace, Microsoft 365, Proton, Zoho, Fastmail, Mimecast, Proofpoint, Cloudflare, HEY, etc.) | Not included | Separate subscription |
 | **Deliverability Hardening (DKIM, BIMI, MTA-STS)** | **Included** — common DKIM selectors, BIMI logo/VMC, MTA-STS policy id | Not included | Separate deliverability tool |
@@ -34,15 +34,18 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
 
 1. **Verified B2B Contacts & Social Profiles**
    - Extracts emails from `mailto:` links, JSON-LD structured data, Cloudflare `data-cfemail` protection, and human-obfuscated text (`hello [at] company [dot] com`, `(at)`, `AT ... DOT`).
-   - Filters out asset filenames (`logo@2x.png`), Sentry DSNs, and placeholder domains (`example.com`).
-   - Captures normalized phone numbers (`tel:`, JSON-LD, international E.164 formats) and canonical social profiles (**LinkedIn**, **X/Twitter**, **GitHub**, **Instagram**, **YouTube**, **Facebook**).
-   - Smart multilingual high-signal link selector targets `/contact`, `/about`, `/team`, `/impressum`, `/imprint`, `/aviso-legal`, `/kontakt`, `/legal`, and `/privacy` — strictly same-site, never wandering into blogs or pagination.
+   - Filters out asset filenames (`logo@2x.png`), Sentry DSNs, template placeholders (`example.com`, `nachname@firma.de`), and text glued onto an address at element boundaries (`privacy@acme.com.customers` is repaired to `privacy@acme.com`; an address without a real public suffix is dropped).
+   - Drops vendor, platform and regulator addresses that appear only in privacy / cookie / terms boilerplate. Every email carries `isOnSiteDomain`, so off-site addresses (a parent group, an agency, a free mailbox) are easy to filter.
+   - Captures normalized phone numbers (`tel:`, JSON-LD, international formats written as E.164 `+<digits>`): the national `(0)` is removed, long numbers are never truncated, fax lines are skipped, and the same line in national and international format is listed once. Canonical social profiles: **LinkedIn**, **X/Twitter**, **GitHub**, **Instagram**, **YouTube**, **Facebook**.
+   - Smart multilingual high-signal link selector targets `/contact`, `/about`, `/team`, `/impressum`, `/imprint`, `/aviso-legal`, `/kontakt`, `/legal`, and `/privacy` — strictly same-site, never wandering into blogs or pagination. When a homepage links to none of them (JavaScript menus), the conventional contact / imprint paths are tried; a deep link that returns 404 falls back to the site root.
+   - **Not the company's site? Not billed.** Bot-protection challenges (Cloudflare, Akamai, Imperva, DataDome, Servicepipe and others; never bypassed), parked or for-sale domains, hosting-company placeholders, coming-soon and maintenance pages are returned as `blocked_challenge`, `parked_domain` or `placeholder_page` with a reason, without the host's contacts, and cost $0.
 
 2. **Live DNS Authentication & Email Deliverability Signals**
    - Live `MX` resolution with automatic **email provider detection** (Google Workspace, Microsoft 365, Proton Mail, Zoho Mail, Fastmail, Mimecast, Proofpoint, Cloudflare Email Routing, Amazon WorkMail/SES, HEY, Barracuda, Cisco, and more).
    - Live `SPF` (`v=spf1`) parsing including qualifier (`-all`, `~all`, `?all`, `+all`) and `include:` providers (revealing ESPs like HubSpot, SendGrid, Mailgun, Postmark, Amazon SES).
    - Live `_dmarc.<domain>` parsing (`p=reject` / `quarantine` / `none`, subdomain policy `sp`, `pct`, `rua`).
-   - **DKIM:** probes the common selectors `google`, `selector1`, `selector2`, `s1`, `hs1`, `k1` (TXT key or CNAME delegation) → `dkimSelectorsFound` + `hasDkim`.
+   - **Subdomain inputs** (`tickets.formula1.com`): when the host has no MX / SPF / DMARC / DKIM / BIMI / MTA-STS record of its own, the organisational domain's (public suffix list) is reported, DMARC with its `sp=` subdomain policy as in RFC 7489. `dnsAuth.recordsSource` says which domain every value came from, and `dnsAuth.subdomainOwnRecords` keeps the host's own answer.
+   - **DKIM:** probes the common selectors `google`, `selector1`, `selector2`, `s1`, `hs1`, `k1` (TXT key or CNAME delegation) → `dkimSelectorsFound` + `hasDkim`. A zone that answers every selector (wildcard) is reported as `dkimWildcard: true` with `hasDkim: null`. `hasDkim: false` means none of these selectors was found, not that DKIM is absent.
    - **BIMI:** `default._bimi.<domain>` → `hasBimi`, logo URL (`bimiLogoUrl`) and whether a Verified Mark Certificate authority is published (`bimiHasVmc`).
    - **MTA-STS:** `_mta-sts.<domain>` → `hasMtaSts` and policy `mtaStsId`.
    - If a DNS query fails (timeout, SERVFAIL), the affected fields are `null` (unknown) rather than reported as missing. A DNS failure never fails the domain. Extra lookups use strict per-query timeouts and bounded concurrency.
@@ -56,6 +59,7 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
 4. **100 B2B Tech Stack Signatures**
    - **CRM & Marketing:** HubSpot, Salesforce/Pardot, Marketo, Klaviyo, Mailchimp, ActiveCampaign, Pipedrive, Apollo.io, Clearbit, 6sense, ZoomInfo, Brevo, Chili Piper, Customer.io.
    - **Support & Live Chat:** Intercom, Drift, Crisp, Zendesk, Freshdesk, Front, Help Scout, Tidio, LiveChat, Gorgias.
+   - **Tags loaded through Google Tag Manager:** the public GTM / Google tag container a site references is read (at most 2 per domain, cached for the whole run), so GA4, Google Ads, Meta Pixel, Microsoft Clarity, LinkedIn Insight, Hotjar, HubSpot, OneTrust, Cookiebot and TikTok Pixel are found even when they are not in the page HTML.
    - **Analytics & Telemetry:** Google Analytics 4, Google Tag Manager, PostHog, Mixpanel, Amplitude, Plausible, Segment, Hotjar, Microsoft Clarity, Fathom, Heap, FullStory, Sentry, Datadog RUM, RudderStack, Pendo, Matomo, Umami.
    - **CMS & Frameworks:** Next.js, Nuxt, Astro, Webflow, Framer, WordPress, Ghost, Shopify, Wix, Squarespace, Drupal, Gatsby, SvelteKit, Remix, Contentful, Sanity, Storyblok, HubSpot CMS.
    - **Payments & Billing:** Stripe, Paddle, Lemon Squeezy, Chargebee, Braintree, PayPal, Adyen, Recurly.
@@ -82,7 +86,7 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
   "verifyDnsAuth": true,
   "detectTechStack": true,
   "checkAiReadiness": true,
-  "maxConcurrency": 6,
+  "maxConcurrency": 10,
   "requestTimeoutMs": 12000
 }
 ```
@@ -95,10 +99,12 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
 | `verifyDnsAuth` | `boolean` | `true` | Run live MX, SPF, DKIM, DMARC, BIMI, MTA-STS, email provider, and per-email MX/disposable/role checks. |
 | `detectTechStack` | `boolean` | `true` | Detect 100 B2B technologies (incl. hiring ATS) from HTML, scripts, links, meta tags, and HTTP headers. |
 | `checkAiReadiness` | `boolean` | `true` | Inspect `/llms.txt`, `/robots.txt` AI bot directives, and `sitemap.xml`. |
-| `maxConcurrency` | `integer` (`1–20`) | `6` | Parallel domains enriched concurrently. |
+| `maxConcurrency` | `integer` (`1–20`) | `10` | Parallel domains enriched concurrently. |
 | `requestTimeoutMs` | `integer` (`3000–30000`) | `12000` | Per-request HTTP timeout in milliseconds. |
 
 At least one valid domain must be supplied via `domains` and/or `domainsText`. Existing `domains`-only inputs behave exactly as before.
+
+**Run timeout:** the default run timeout is 3,600 s. Typical per-domain time is about 8–10 s (p95 about 21 s), so a default run of 10 parallel domains handles roughly 2,000–4,000 domains. For larger lists raise the run timeout, or Resurrect a timed-out run: it continues where it stopped and never charges a domain twice.
 
 ### `domainsText` Example
 
@@ -139,7 +145,8 @@ A company on Greenhouse would additionally show `"atsPlatforms": ["Greenhouse"]`
       "isRole": true,
       "isDisposable": false,
       "emailProvider": "Google Workspace",
-      "sourceUrl": "https://apify.com/"
+      "sourceUrl": "https://apify.com/",
+      "isOnSiteDomain": true
     },
     {
       "email": "hello@apify.com",
@@ -148,7 +155,8 @@ A company on Greenhouse would additionally show `"atsPlatforms": ["Greenhouse"]`
       "isRole": true,
       "isDisposable": false,
       "emailProvider": "Google Workspace",
-      "sourceUrl": "https://apify.com/contact"
+      "sourceUrl": "https://apify.com/contact",
+      "isOnSiteDomain": true
     }
   ],
   "phones": [],
@@ -196,7 +204,11 @@ A company on Greenhouse would additionally show `"atsPlatforms": ["Greenhouse"]`
     "mtaStsId": "cf154d18ee3b5e8b",
     "mtaStsRecord": "v=STSv1; id=cf154d18ee3b5e8b",
     "hasDkim": true,
-    "dkimSelectorsFound": ["google"]
+    "dkimSelectorsFound": ["google"],
+    "dkimWildcard": false,
+    "queriedDomain": "apify.com",
+    "organizationalDomain": "apify.com",
+    "recordsSource": { "mx": "domain", "spf": "domain", "dmarc": "domain", "dkim": "domain", "bimi": "domain", "mtaSts": "domain" }
   },
   "hasDkim": true,
   "dkimSelectorsFound": ["google"],
@@ -261,13 +273,24 @@ This Actor uses Apify's transparent **Pay-per-Event (PPE)** billing model:
 
 | Event Name | Price | When It Is Charged |
 | :--- | :--- | :--- |
-| `domain-enriched` | **`$0.002`** (`$2.00` per 1,000 domains) | Charged **once** per successfully enriched domain (`status: "enriched"`), regardless of how many pages were inspected or how many DNS / deliverability / intent checks ran. |
+| `domain-enriched` | **`$0.002`** (`$2.00` per 1,000 domains) | Charged **once** per domain that returns contact data (`status: "enriched"`: at least one email, phone or social profile), regardless of how many pages were inspected or how many DNS / deliverability / intent checks ran. |
 
 ### Fair-Billing Guarantees
-- **No charge for failed domains:** Invalid inputs, unreachable websites, HTTP 4xx/5xx errors, DNS failures, and SSRF-blocked targets emit a diagnostic `status: "failed"` record and are **never charged**. Invalid or blocked entries in `domainsText` are dropped before enrichment and cost nothing.
+- **You pay only for a usable lead row.** Every other row is delivered free with an honest `status`, `errorCode` and `error`:
+
+  | `status` | Meaning | Charged |
+  | :--- | :--- | :--- |
+  | `enriched` | The company's site, with at least one email, phone or social profile | `$0.002` |
+  | `no_contact_data` | The site was reached but no email, phone or social profile was found. DNS, tech-stack and intent data are included | free |
+  | `blocked_challenge` | The homepage is a bot-protection challenge or CAPTCHA (never bypassed) | free |
+  | `parked_domain` | The domain is parked, for sale, or redirects to a parking page | free |
+  | `placeholder_page` | Hosting-company placeholder, default server page, coming-soon or maintenance page | free |
+  | `failed` | Invalid input, unreachable website, HTTP 4xx/5xx, DNS failure or SSRF-blocked target | free |
+
+  Junk pages never return the hosting company's contacts as the lead's. Invalid or blocked entries in `domainsText` are dropped before enrichment and cost nothing. `RUN_SUMMARY.notBilledByStatus` counts the free rows by status.
 - **Automatic deduplication:** Submitting `stripe.com` and `https://www.stripe.com/` in the same run enriches and bills `stripe.com` only **once**.
 - **No double billing on Resurrect:** progress (`PROCESSED_DOMAINS`) is saved to the key-value store right after every charge, and each charge carries a per-run, per-domain idempotency key, so a crashed, aborted, timed-out or migrated run that you **Resurrect** skips every domain it already billed and never writes its row twice.
-- **Cumulative run summary:** `RUN_SUMMARY` is written at start, during the run, on abort, migration and shortly before the run timeout, and always reports totals for the whole run (including resurrected segments): processed, enriched, failed and charged domains.
+- **Cumulative run summary:** `RUN_SUMMARY` is written at start, during the run, on abort, migration and shortly before the run timeout, and always reports totals for the whole run (including resurrected segments): processed, enriched, free (by status) and charged domains.
 - **Strict spending cap:** Honors Apify's `maxTotalChargeUsd` budget limit immediately via `eventChargeLimitReached` — halting further enrichment cleanly the moment your budget is reached.
 
 ---

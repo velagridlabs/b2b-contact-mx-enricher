@@ -16,7 +16,16 @@
         ]
       },
       "status": {
-        "type": "string"
+        "type": "string",
+        "enum": [
+          "enriched",
+          "failed",
+          "blocked_challenge",
+          "parked_domain",
+          "placeholder_page",
+          "no_contact_data"
+        ],
+        "description": "Only \"enriched\" rows (at least one email, phone or social profile) are billed. failed, blocked_challenge, parked_domain, placeholder_page and no_contact_data rows are free; errorCode and error explain why."
       },
       "errorCode": {
         "type": [

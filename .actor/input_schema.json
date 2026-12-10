@@ -1,6 +1,6 @@
 {
   "title": "B2B Website Contact, Tech Stack & MX/SPF/DMARC Enricher Input",
-  "description": "Provide a list of B2B domains or URLs (as an array and/or as bulk text) to enrich. Each domain is billed once upon successful enrichment — never per crawled page.",
+  "description": "Provide a list of B2B domains or URLs (as an array and/or as bulk text) to enrich. A domain is billed once, only when it returns at least one email, phone or social profile — never per crawled page. Failed domains, bot challenges, parked domains, placeholder pages and sites without contact data are free.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {
@@ -58,8 +58,8 @@
     "maxConcurrency": {
       "title": "Max Concurrent Domains",
       "type": "integer",
-      "description": "Maximum number of domains to enrich in parallel.",
-      "default": 6,
+      "description": "Maximum number of domains to enrich in parallel. The default of 10 fits the default 512 MB memory.",
+      "default": 10,
       "minimum": 1,
       "maximum": 20,
       "editor": "number"

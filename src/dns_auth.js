@@ -1,5 +1,6 @@
 import dns from 'node:dns/promises';
 import { trimTrailing } from './ssrf.js';
+import { organizationalDomain } from './quality.js';
 
 export const DEFAULT_DNS_TIMEOUT_MS = 3_000;
 const MAX_CACHE_ENTRIES = 5_000;
@@ -34,6 +35,22 @@ const EMAIL_PROVIDER_RULES = [
     { provider: 'ForwardEmail', patterns: [/\.forwardemail\.net$/] },
     { provider: 'HEY', patterns: [/\.app\.hey\.com$/, /\.hey\.com$/] },
     { provider: 'Yandex 360', patterns: [/^mx\.yandex\.(net|ru)$/, /\.yandex\.net$/] },
+    { provider: 'Trend Micro Email Security', patterns: [/\.trendmicro\.(eu|com|co\.jp)$/, /\.tmes\.trendmicro\./] },
+    { provider: 'Sophos Email', patterns: [/\.sophos\.com$/] },
+    { provider: 'Hornetsecurity', patterns: [/\.hornetsecurity\.com$/] },
+    { provider: 'Trellix / FireEye Email Security', patterns: [/\.fireeyecloud\.com$/] },
+    { provider: 'Proofpoint Essentials', patterns: [/\.gpphosted\.com$/] },
+    { provider: 'Symantec Email Security.cloud', patterns: [/\.messagelabs\.com$/] },
+    { provider: 'Forcepoint Email Security', patterns: [/\.mailcontrol\.com$/] },
+    { provider: 'SpamExperts / N-able', patterns: [/\.spamexperts\.(com|net|eu)$/, /\.antispamcloud\.com$/] },
+    { provider: 'Libraesva', patterns: [/\.libraesva\.com$/] },
+    { provider: 'T-Online / Telekom', patterns: [/\.t-online\.de$/] },
+    { provider: 'Tencent / QQ Mail', patterns: [/\.qq\.com$/] },
+    { provider: 'Mail.ru for Business', patterns: [/\.mail\.ru$/] },
+    { provider: 'Strato', patterns: [/\.rzone\.de$/] },
+    { provider: 'united-domains', patterns: [/\.united-domains\.de$/] },
+    { provider: 'Hostinger', patterns: [/\.hostinger\.com$/] },
+    { provider: 'Yahoo', patterns: [/\.yahoodns\.net$/] },
 ];
 
 /**
@@ -333,6 +350,12 @@ export function isRoleEmail(email) {
 /** Common DKIM selectors probed for `<selector>._domainkey.<domain>`. */
 export const COMMON_DKIM_SELECTORS = Object.freeze(['google', 'selector1', 'selector2', 's1', 'hs1', 'k1']);
 
+/**
+ * A selector no real signer uses: when it resolves, the zone answers every `*._domainkey` name
+ * (wildcard), so the common-selector hits prove nothing (6/115 `hasDkim: true` rows in the benchmark).
+ */
+export const DKIM_WILDCARD_PROBE_SELECTOR = 'vg-nonexistent-7q3x9';
+
 // Extra deliverability lookups (BIMI, MTA-STS, DKIM) run with bounded concurrency
 const MAX_EXTRA_DNS_CONCURRENCY = 6;
 const MAX_TXT_RECORD_LENGTH = 4_096;
@@ -485,15 +508,18 @@ async function checkDeliverabilityRecords(domain, resolver, timeoutMs) {
         () => lookupRecords(() => resolver.resolveTxt(`default._bimi.${domain}`), timeoutMs),
         () => lookupRecords(() => resolver.resolveTxt(`_mta-sts.${domain}`), timeoutMs),
         ...COMMON_DKIM_SELECTORS.map((selector) => () => probeDkimSelector(resolver, domain, selector, timeoutMs)),
+        () => probeDkimSelector(resolver, domain, DKIM_WILDCARD_PROBE_SELECTOR, timeoutMs),
     ];
-    const [rawBimi, rawMtaSts, ...dkimProbes] = await runBounded(tasks, MAX_EXTRA_DNS_CONCURRENCY);
-    return { rawBimi, rawMtaSts, dkimProbes };
+    const results = await runBounded(tasks, MAX_EXTRA_DNS_CONCURRENCY);
+    const [rawBimi, rawMtaSts, ...probes] = results;
+    const dkimWildcard = probes.pop() === true;
+    return { rawBimi, rawMtaSts, dkimProbes: probes, dkimWildcard };
 }
 
 /**
  * Summarize deliverability probe results (null-on-error semantics).
  */
-function summarizeDeliverability({ rawBimi, rawMtaSts, dkimProbes }) {
+function summarizeDeliverability({ rawBimi, rawMtaSts, dkimProbes, dkimWildcard = false }) {
     const bimi = rawBimi === null
         ? { hasBimi: null, bimiRecord: null, bimiLogoUrl: null, bimiHasVmc: null, bimiVmcUrl: null }
         : parseBimiRecords(rawBimi);
@@ -501,13 +527,15 @@ function summarizeDeliverability({ rawBimi, rawMtaSts, dkimProbes }) {
         ? { hasMtaSts: null, mtaStsId: null, mtaStsRecord: null }
         : parseMtaStsRecords(rawMtaSts);
 
-    const dkimSelectorsFound = COMMON_DKIM_SELECTORS.filter((_, i) => dkimProbes[i] === true);
+    const dkimSelectorsFound = dkimWildcard ? [] : COMMON_DKIM_SELECTORS.filter((_, i) => dkimProbes[i] === true);
     let hasDkim;
-    if (dkimSelectorsFound.length > 0) hasDkim = true;
+    // A wildcard zone answers any selector: presence of DKIM cannot be told from the probe
+    if (dkimWildcard) hasDkim = null;
+    else if (dkimSelectorsFound.length > 0) hasDkim = true;
     else if (dkimProbes.length > 0 && dkimProbes.every((r) => r === null)) hasDkim = null;
     else hasDkim = false;
 
-    return { ...bimi, ...mtaSts, hasDkim, dkimSelectorsFound };
+    return { ...bimi, ...mtaSts, hasDkim, dkimSelectorsFound, dkimWildcard };
 }
 
 const EMPTY_DELIVERABILITY = Object.freeze({
@@ -521,6 +549,7 @@ const EMPTY_DELIVERABILITY = Object.freeze({
     mtaStsRecord: null,
     hasDkim: false,
     dkimSelectorsFound: [],
+    dkimWildcard: false,
 });
 
 /**
@@ -564,7 +593,7 @@ const defaultResolver = {
  *   cache?: ReturnType<typeof createDnsCache>,
  * }} [options]
  */
-export async function checkDomainDnsAuth(rawDomain, options = {}) {
+async function checkSingleDomainDnsAuth(rawDomain, options = {}) {
     const domain = String(rawDomain || '').trim().toLowerCase().replace(/^www\./, '').replace(/\.+$/, '');
     const resolver = options.resolver ?? defaultResolver;
     const timeoutMs = options.timeoutMs ?? DEFAULT_DNS_TIMEOUT_MS;
@@ -749,4 +778,76 @@ export async function enrichEmailsWithDns(emails, options = {}) {
         const mxRes = domainResults.get(d) ?? { hasMx: false, emailProvider: 'none' };
         return classifyEmail(entry.email, mxRes, entry.sourceUrl ?? null);
     });
+}
+
+/**
+ * Live MX, SPF, DMARC, BIMI, MTA-STS and common-DKIM-selector checks for a domain, with
+ * organisational-domain fallback for subdomain inputs (2026-12-09 field benchmark: 13 of 14
+ * subdomain rows reported missing MX / SPF / DMARC that the organisation has, e.g.
+ * `tickets.formula1.com` without DMARC while `formula1.com` is `p=reject`).
+ *
+ * - The queried host's own records always win.
+ * - DMARC falls back as in RFC 7489 §6.6.3: no `_dmarc.<host>` record -> the organisational
+ *   domain's record applies, with its `sp=` subdomain policy when present.
+ * - MX / SPF / DKIM / BIMI / MTA-STS: when the host has none, the organisational domain's are
+ *   reported, because that is where the company's mailboxes live.
+ * - `dnsAuth.recordsSource` says, per record family, which domain the value came from, and
+ *   `dnsAuth.queriedDomain` / `dnsAuth.organizationalDomain` name both, so nothing is hidden.
+ *
+ * @param {string} rawDomain
+ * @param {Parameters<typeof checkSingleDomainDnsAuth>[1]} [options]
+ */
+export async function checkDomainDnsAuth(rawDomain, options = {}) {
+    const own = await checkSingleDomainDnsAuth(rawDomain, options);
+    const host = own.domain;
+    const org = host && host.includes('.') ? organizationalDomain(host) : null;
+    const source = (s) => ({ mx: s, spf: s, dmarc: s, dkim: s, bimi: s, mtaSts: s });
+    if (!org || org === host) {
+        return { ...own, queriedDomain: host, organizationalDomain: org ?? host, recordsSource: source('domain') };
+    }
+
+    const parent = await checkSingleDomainDnsAuth(org, options);
+    const merged = { ...own, queriedDomain: host, organizationalDomain: org };
+    const recordsSource = source('domain');
+    // `false` = authoritatively missing on the host; `null` (lookup failed) also takes the parent's answer
+    const missing = (v) => v === false || v === null;
+
+    if (missing(own.hasMx) && parent.hasMx) {
+        Object.assign(merged, { hasMx: parent.hasMx, emailProvider: parent.emailProvider, mxRecords: parent.mxRecords });
+        recordsSource.mx = 'organizational_domain';
+    }
+    if (missing(own.hasSpf) && parent.hasSpf) {
+        Object.assign(merged, {
+            hasSpf: parent.hasSpf, spfRecord: parent.spfRecord, spfQualifier: parent.spfQualifier, spfIncludes: parent.spfIncludes,
+        });
+        recordsSource.spf = 'organizational_domain';
+    }
+    if (missing(own.hasDmarc) && parent.hasDmarc) {
+        Object.assign(merged, {
+            hasDmarc: true,
+            dmarcPolicy: parent.dmarcSubdomainPolicy ?? parent.dmarcPolicy,
+            dmarcSubdomainPolicy: parent.dmarcSubdomainPolicy,
+            dmarcPct: parent.dmarcPct,
+            hasRua: parent.hasRua,
+            dmarcRecord: parent.dmarcRecord,
+        });
+        recordsSource.dmarc = 'organizational_domain';
+    }
+    if (missing(own.hasDkim) && (parent.hasDkim || parent.dkimWildcard)) {
+        Object.assign(merged, { hasDkim: parent.hasDkim, dkimSelectorsFound: parent.dkimSelectorsFound, dkimWildcard: parent.dkimWildcard });
+        recordsSource.dkim = 'organizational_domain';
+    }
+    if (missing(own.hasBimi) && parent.hasBimi) {
+        Object.assign(merged, {
+            hasBimi: true, bimiRecord: parent.bimiRecord, bimiLogoUrl: parent.bimiLogoUrl, bimiHasVmc: parent.bimiHasVmc, bimiVmcUrl: parent.bimiVmcUrl,
+        });
+        recordsSource.bimi = 'organizational_domain';
+    }
+    if (missing(own.hasMtaSts) && parent.hasMtaSts) {
+        Object.assign(merged, { hasMtaSts: true, mtaStsId: parent.mtaStsId, mtaStsRecord: parent.mtaStsRecord });
+        recordsSource.mtaSts = 'organizational_domain';
+    }
+    merged.recordsSource = recordsSource;
+    merged.subdomainOwnRecords = { hasMx: own.hasMx, hasSpf: own.hasSpf, hasDmarc: own.hasDmarc, hasDkim: own.hasDkim };
+    return merged;
 }

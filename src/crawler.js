@@ -5,7 +5,13 @@ import {
     isBlockedHostname,
 } from './ssrf.js';
 import { checkDomainDnsAuth, enrichEmailsWithDns } from './dns_auth.js';
-import { detectTechStack, detectAtsPlatforms, mergeTechDetections } from './tech_stack.js';
+import {
+    detectTechStack, detectAtsPlatforms, mergeTechDetections, extractTagManagerIds, detectViaTagContainers,
+} from './tech_stack.js';
+import {
+    ROW_STATUS, detectJunkPage, applyBillingGate, organizationalDomain, repairGluedEmail, isPlaceholderEmail,
+    thirdPartyEmailReason, dropGluedDuplicates, isFaxContext, stripTrunkZero,
+} from './quality.js';
 
 const HTML_CONTENT_TYPES = ['text/html', 'application/xhtml+xml'];
 
@@ -170,6 +176,9 @@ export function isValidBusinessEmail(rawEmail) {
     const apex = labels.slice(-2).join('.');
     if (NOISE_EMAIL_DOMAINS.has(apex)) return false;
 
+    // Template placeholders (`nachname@firma.de`, `john.doe@company.com`)
+    if (isPlaceholderEmail(email)) return false;
+
     // Filter out image retina patterns (e.g. logo@2x.png) or package versions (react@18.2.0)
     if (/^\d+x\./.test(domain)) return false;
 
@@ -193,12 +202,14 @@ export function extractEmailsFromText(text) {
     const regex = /(?<![\p{Script=Latin}\p{N}._%+-])[a-zA-Z0-9._%+-]{1,64}@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+/gu;
     let match;
     while ((match = regex.exec(normalized)) !== null) {
-        const candidate = match[0].replace(/\.+$/, '').toLowerCase();
-        if (isValidBusinessEmail(candidate)) {
+        // Neighbouring text glued onto the address (`a@b.com.customers`, `a@b.comopens`, `555-0577info@b.com`)
+        // is cut back to a real public suffix; an address without one is dropped
+        const candidate = repairGluedEmail(match[0].replace(/\.+$/, '').toLowerCase());
+        if (candidate && isValidBusinessEmail(candidate)) {
             found.add(candidate);
         }
     }
-    return [...found];
+    return dropGluedDuplicates([...found]);
 }
 
 /**
@@ -263,8 +274,9 @@ function walkJsonLd(node, out, depth = 0) {
  */
 export function normalizePhone(raw) {
     if (typeof raw !== 'string') return null;
-    const cleaned = raw.replace(/^tel:/i, '').trim().replace(/\s+/g, ' ');
-    if (!cleaned || cleaned.length > 30) return null;
+    // `+49 (0)30 ...`: the national trunk `(0)` is never dialled from abroad and never part of E.164
+    const cleaned = stripTrunkZero(raw.replace(/^tel:/i, '').trim().replace(/\s+/g, ' ')).trim();
+    if (!cleaned || cleaned.length > 32) return null;
     // Reject dates (YYYY-MM-DD, DD.MM.YYYY) and version numbers
     if (/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/.test(cleaned)) return null;
     if (/^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}$/.test(cleaned)) return null;
@@ -277,6 +289,22 @@ export function normalizePhone(raw) {
     if (digits === '12345678' || digits === '123456789' || digits === '1234567890') return null;
 
     return cleaned.startsWith('+') ? `+${digits}` : cleaned.replace(/[^\d+()\s.-]/g, '').trim();
+}
+
+/**
+ * Deduplicate the same line written in national and international format
+ * (`030 1234567` and `+49301234567`): the international (E.164) form is kept.
+ * @param {string[]} phones
+ * @returns {string[]}
+ */
+export function dedupePhones(phones) {
+    const intl = phones.filter((p) => p.startsWith('+')).map((p) => p.replace(/\D/g, ''));
+    return phones.filter((p) => {
+        if (p.startsWith('+')) return true;
+        const national = p.replace(/\D/g, '').replace(/^0+/, '');
+        if (national.length < 7) return true;
+        return !intl.some((d) => d.length > national.length && d.length - national.length <= 3 && d.endsWith(national));
+    });
 }
 
 /**
@@ -298,9 +326,14 @@ export function extractPhones($, visibleText, jsonLdPhones = []) {
         }
     };
 
+    // Fax lines published as `tel:` links (`<a href="tel:...">Fax ...</a>`) are not phones
+    const isFaxAnchor = (el) => /^\s*(?:fax|telefax|t[ée]l[ée]copie|факс)\b/i.test($(el).text())
+        || /(?:fax|telefax|t[ée]l[ée]copie|факс)\s*[:.]?\s*$/i.test(String($(el).prev().text() || '').slice(-30))
+        || /\bfax\b/i.test(String($(el).attr('aria-label') || $(el).attr('title') || ''));
+
     $('a[href^="tel:" i]').each((_, el) => {
         const href = $(el).attr('href');
-        if (href) {
+        if (href && !isFaxAnchor(el)) {
             try {
                 addPhone(decodeURIComponent(href));
             } catch {
@@ -311,16 +344,20 @@ export function extractPhones($, visibleText, jsonLdPhones = []) {
 
     for (const p of jsonLdPhones) addPhone(p);
 
-    // High-precision international phone numbers in visible text (must start with +country code)
+    // High-precision international phone numbers in visible text (must start with +country code).
+    // The whole number is captured (no group cap, so `+33 (0)1 85 14 62 50` is never truncated), the
+    // `(0)` trunk is removed, and numbers labelled as fax lines are skipped.
     if (visibleText) {
-        const intlRegex = /(?:^|[\s,:(])(\+[1-9]\d{0,2}[\s.-]?(?:\(?\d{1,4}\)?[\s.-]?){2,4}\d{2,4})(?=$|[\s,;)!?.])/g;
+        const intlRegex = /(?:^|[\s,:;(/|])(\+[1-9]\d{0,2}(?:[\s.\-/]{0,3}(?:\(\s?\d{1,4}\s?\)|\d{1,5})){1,8})(?![\d])/g;
         let match;
         while ((match = intlRegex.exec(visibleText)) !== null) {
+            const start = match.index + match[0].indexOf(match[1]);
+            if (isFaxContext(visibleText.slice(Math.max(0, start - 40), start))) continue;
             addPhone(match[1]);
         }
     }
 
-    return [...phones.values()].slice(0, 10);
+    return dedupePhones([...phones.values()]).slice(0, 10);
 }
 
 /**
@@ -700,7 +737,12 @@ export function selectHighSignalLinks($, finalHomepageUrl, maxExtraPages) {
  */
 function extractVisibleText(html) {
     if (!html) return '';
-    const spacedHtml = html.replace(/></g, '> <');
+    // Whitespace at element boundaries: adjacent tags and block / line-break tags never glue text
+    // together (`privacy@acme.com<br>Customers` must not become `privacy@acme.com.customers`)
+    const spacedHtml = html
+        .replace(/></g, '> <')
+        .replace(/<(\/?)(br|p|div|li|ul|ol|td|th|tr|table|h[1-6]|section|article|header|footer|nav|aside|address|dd|dt|dl|label|button|option|blockquote|figcaption|small)\b/gi, ' <$1$2')
+        .replace(/<\/(p|div|li|td|th|h[1-6]|section|article|header|footer|address|dd|dt|label|button)>/gi, '</$1> ');
     const $text = loadHtml(spacedHtml);
     $text('script, style, noscript, svg, template, iframe').remove();
     // htmlparser2 does not synthesize a missing <body>, so fall back to the whole document
@@ -839,17 +881,37 @@ function parseHtmlPage({ html, headers, url, detectTech }) {
         considerSocial(sameAsUrl);
     }
 
+    let internalLinkCount = 0;
+    try {
+        const pageHost = stripWww(new URL(url).hostname);
+        $('a[href]').each((_, el) => {
+            if (internalLinkCount >= 50) return false;
+            try {
+                const target = new URL(String($(el).attr('href') || '').trim(), url);
+                if (stripWww(target.hostname) === pageHost && (target.pathname.length > 1 || target.search)) internalLinkCount += 1;
+            } catch {
+                // ignore malformed hrefs
+            }
+            return undefined;
+        });
+    } catch {
+        // invalid page URL
+    }
+
     return {
         $,
         title,
         description,
         language,
-        emails: [...emails],
+        emails: dropGluedDuplicates([...emails]),
         phones,
         socialLinks,
         techDetections,
         atsPlatforms,
         intentLinks,
+        visibleText,
+        internalLinkCount,
+        tagManagerIds: detectTech ? extractTagManagerIds(html) : [],
     };
 }
 
@@ -1149,6 +1211,25 @@ export async function crawlDomain(rawInput, options = {}) {
         return makeFailure(domain, 'NON_HTML_RESPONSE', 'Homepage returned non-HTML content type', homeRes.status, homeRes.url);
     }
 
+    // A deep link that no longer exists (CRM columns often hold old page URLs): fall back to the site root
+    if ((homeRes.status === 404 || homeRes.status === 410) && !homeRes.skippedByContentType) {
+        let rootUrl = null;
+        try {
+            const u = new URL(startUrl);
+            if (u.pathname.length > 1 || u.search) rootUrl = `${u.origin}/`;
+        } catch {
+            rootUrl = null;
+        }
+        if (rootUrl) {
+            try {
+                const rootRes = await fetchFn(rootUrl, { timeoutMs, maxBytes: MAX_RESPONSE_BYTES, allowedContentTypes: HTML_CONTENT_TYPES });
+                if (!rootRes.skippedByContentType && rootRes.status >= 200 && rootRes.status < 300) homeRes = rootRes;
+            } catch {
+                // keep the original 404
+            }
+        }
+    }
+
     // Only a 2xx page is a successful (billable) enrichment; redirects were already followed
     if (homeRes.status < 200 || homeRes.status >= 300) {
         await dnsAuthPromise.catch(() => null);
@@ -1177,18 +1258,53 @@ export async function crawlDomain(rawInput, options = {}) {
         detectTech,
     });
 
-    // Pick up to (maxPages - 1) high-signal internal links (contact/imprint/about/team/legal)
-    const extraLinks = selectHighSignalLinks(homeParsed.$, finalUrl, maxPages - 1);
+    // Customer-value gate: a bot challenge, a parked domain or a hosting placeholder is not the
+    // company's site. Its contacts belong to the host (or are unreadable), so none are returned and
+    // the row is never billed. Live DNS for the domain is still accurate and included free.
+    const junk = detectJunkPage({
+        html: homeRes.body,
+        title: homeParsed.title,
+        visibleText: homeParsed.visibleText,
+        finalUrl,
+        inputDomain: domain,
+        internalLinkCount: homeParsed.internalLinkCount,
+    });
+    if (junk) {
+        const dnsAuthJunk = await dnsAuthPromise.catch(() => null);
+        return {
+            ...makeFailure(domain, junk.errorCode, junk.reason, homeRes.status, finalUrl),
+            status: junk.status,
+            title: homeParsed.title,
+            language: homeParsed.language,
+            ...dnsFields(dnsAuthJunk),
+            pagesCrawled: [finalUrl],
+            pagesCrawledCount: 1,
+        };
+    }
+
+    // Pick up to (maxPages - 1) high-signal internal links (contact/imprint/about/team/legal);
+    // when the homepage links to none (JS menus), try the conventional contact / imprint paths
+    let extraLinks = selectHighSignalLinks(homeParsed.$, finalUrl, maxPages - 1);
+    if (extraLinks.length === 0 && maxPages > 1) {
+        extraLinks = fallbackContactUrls(finalUrl, homeParsed.language).slice(0, Math.min(2, maxPages - 1));
+    }
+
+    // GA4, Meta Pixel, Clarity, LinkedIn Insight... injected through Google Tag Manager
+    const tagContainersPromise = detectTech && homeParsed.tagManagerIds.length > 0
+        ? detectViaTagContainers(homeParsed.tagManagerIds, { fetchFn, timeoutMs, cache: options.tagContainerCache })
+            .catch(() => ({ detections: [], containers: [] }))
+        : Promise.resolve({ detections: [], containers: [] });
 
     // Start AI/GEO readiness probe in parallel with extra page fetches
     const aiReadinessPromise = checkAi
         ? checkAiReadiness(origin, { fetchFn, timeoutMs })
         : Promise.resolve(null);
 
-    // Crawl extra high-signal pages with small per-domain concurrency (2)
+    // Crawl extra high-signal pages with small per-domain concurrency (3)
     const extraPageResults = [];
     const queue = [...extraLinks];
-    const perDomainWorkers = Array.from({ length: Math.min(2, queue.length) }, async () => {
+    const homeHost = stripWww(new URL(finalUrl).hostname);
+    const perDomainWorkers = Array.from({ length: Math.min(3, queue.length) }, async () => {
         while (queue.length > 0) {
             const targetUrl = queue.shift();
             if (!targetUrl) break;
@@ -1198,7 +1314,13 @@ export async function crawlDomain(rawInput, options = {}) {
                     maxBytes: MAX_RESPONSE_BYTES,
                     allowedContentTypes: HTML_CONTENT_TYPES,
                 });
-                if (!res.skippedByContentType && res.status >= 200 && res.status < 300 && res.body) {
+                let sameSite = false;
+                try {
+                    sameSite = stripWww(new URL(res.url).hostname) === homeHost;
+                } catch {
+                    sameSite = false;
+                }
+                if (sameSite && !res.skippedByContentType && res.status >= 200 && res.status < 300 && res.body) {
                     extraPageResults.push({
                         url: res.url,
                         parsed: parseHtmlPage({
@@ -1215,20 +1337,27 @@ export async function crawlDomain(rawInput, options = {}) {
         }
     });
 
-    const [dnsAuth, aiReadiness] = await Promise.all([
+    const [dnsAuth, aiReadiness, tagContainers] = await Promise.all([
         dnsAuthPromise,
         aiReadinessPromise,
+        tagContainersPromise,
         Promise.all(perDomainWorkers),
     ]);
 
     // Merge results across homepage + extra high-signal pages
-    /** @type {Map<string, string>} */
+    /** @type {Map<string, string>} first source page per email */
     const emailSourceMap = new Map();
-    for (const email of homeParsed.emails) {
-        if (!emailSourceMap.has(email)) emailSourceMap.set(email, finalUrl);
-    }
+    /** @type {Map<string, string[]>} every page an email was seen on */
+    const emailPages = new Map();
+    const noteEmail = (email, pageUrl) => {
+        if (!emailSourceMap.has(email)) emailSourceMap.set(email, pageUrl);
+        const pages = emailPages.get(email) ?? [];
+        if (!pages.includes(pageUrl)) pages.push(pageUrl);
+        emailPages.set(email, pages);
+    };
+    for (const email of homeParsed.emails) noteEmail(email, finalUrl);
 
-    const phoneMap = new Map();
+    const phoneMap = new Map(); // digits -> formatted
     for (const p of homeParsed.phones) {
         const key = p.replace(/\D/g, '');
         if (!phoneMap.has(key)) phoneMap.set(key, p);
@@ -1243,9 +1372,7 @@ export async function crawlDomain(rawInput, options = {}) {
         if (!pagesCrawled.includes(extra.url)) {
             pagesCrawled.push(extra.url);
         }
-        for (const email of extra.parsed.emails) {
-            if (!emailSourceMap.has(email)) emailSourceMap.set(email, extra.url);
-        }
+        for (const email of extra.parsed.emails) noteEmail(email, extra.url);
         for (const p of extra.parsed.phones) {
             const key = p.replace(/\D/g, '');
             if (!phoneMap.has(key)) phoneMap.set(key, p);
@@ -1260,26 +1387,35 @@ export async function crawlDomain(rawInput, options = {}) {
         atsLists.push(extra.parsed.atsPlatforms);
     }
 
-    const rawEmailEntries = [...emailSourceMap.entries()].slice(0, MAX_EMAILS_PER_DOMAIN).map(([email, sourceUrl]) => ({
+    // Addresses of vendors, processors and regulators (privacy-policy boilerplate) are not the lead's
+    const siteOrgDomain = organizationalDomain(domain) ?? domain;
+    const keptEmails = dropGluedDuplicates([...emailSourceMap.keys()])
+        .filter((email) => !thirdPartyEmailReason(email, { siteOrgDomain, sourceUrls: emailPages.get(email) ?? [] }));
+    const rawEmailEntries = keptEmails.slice(0, MAX_EMAILS_PER_DOMAIN).map((email) => ({
         email,
-        sourceUrl,
+        sourceUrl: emailSourceMap.get(email) ?? null,
     }));
+    techLists.push(tagContainers?.detections ?? []);
 
-    const enrichedEmails = await enrichEmailsWithDns(rawEmailEntries, {
+    const enrichedEmails = (await enrichEmailsWithDns(rawEmailEntries, {
         verifyDnsAuth: verifyDns,
         cache: options.dnsCache,
         resolver: options.dnsResolver,
-    });
+    })).map((entry) => ({
+        ...entry,
+        // Off-site addresses (a parent group, a free mailbox, an agency) are kept but flagged
+        isOnSiteDomain: (organizationalDomain(entry.domain) ?? entry.domain) === siteOrgDomain,
+    }));
 
     const { techStack, techStackByCategory } = detectTech
         ? mergeTechDetections(techLists)
         : { techStack: [], techStackByCategory: {} };
 
-    return {
+    const record = {
         input: String(rawInput),
         domain,
         finalUrl,
-        status: 'enriched',
+        status: ROW_STATUS.ENRICHED,
         errorCode: null,
         httpStatus: homeRes.status,
         title: homeParsed.title,
@@ -1287,16 +1423,9 @@ export async function crawlDomain(rawInput, options = {}) {
         language: homeParsed.language,
         emailList: enrichedEmails.map((e) => e.email),
         emails: enrichedEmails,
-        phones: [...phoneMap.values()],
+        phones: dedupePhones([...phoneMap.values()]),
         socialLinks,
-        emailProvider: dnsAuth ? dnsAuth.emailProvider : null,
-        hasSpf: dnsAuth ? dnsAuth.hasSpf : null,
-        dmarcPolicy: dnsAuth ? dnsAuth.dmarcPolicy : null,
-        hasDkim: dnsAuth ? dnsAuth.hasDkim : null,
-        dkimSelectorsFound: dnsAuth ? dnsAuth.dkimSelectorsFound : [],
-        hasBimi: dnsAuth ? dnsAuth.hasBimi : null,
-        hasMtaSts: dnsAuth ? dnsAuth.hasMtaSts : null,
-        dnsAuth,
+        ...dnsFields(dnsAuth),
         techStack,
         techStackByCategory,
         ...summarizeBuyingIntent(intentLists, atsLists),
@@ -1307,4 +1436,53 @@ export async function crawlDomain(rawInput, options = {}) {
         enrichedAt,
         error: null,
     };
+
+    // No email, phone or social profile: delivered free as `no_contact_data`, never billed
+    return applyBillingGate(record).record;
+}
+
+/**
+ * Top-level DNS / deliverability fields of a row (null-safe).
+ * @param {any} dnsAuth
+ */
+function dnsFields(dnsAuth) {
+    return {
+        emailProvider: dnsAuth ? dnsAuth.emailProvider : null,
+        hasSpf: dnsAuth ? dnsAuth.hasSpf : null,
+        dmarcPolicy: dnsAuth ? dnsAuth.dmarcPolicy : null,
+        hasDkim: dnsAuth ? dnsAuth.hasDkim : null,
+        dkimSelectorsFound: dnsAuth ? dnsAuth.dkimSelectorsFound : [],
+        hasBimi: dnsAuth ? dnsAuth.hasBimi : null,
+        hasMtaSts: dnsAuth ? dnsAuth.hasMtaSts : null,
+        dnsAuth: dnsAuth ?? null,
+    };
+}
+
+const FALLBACK_CONTACT_PATHS = {
+    de: ['/kontakt', '/impressum'],
+    fr: ['/contact', '/mentions-legales'],
+    es: ['/contacto', '/aviso-legal'],
+    it: ['/contatti', '/contact'],
+    nl: ['/contact', '/over-ons'],
+    pl: ['/kontakt', '/o-nas'],
+    ru: ['/contacts', '/kontakty'],
+    default: ['/contact', '/contact-us'],
+};
+
+/**
+ * Conventional same-site contact / imprint URLs to try when the homepage links to none.
+ * @param {string} finalUrl
+ * @param {string | null} language
+ * @returns {string[]}
+ */
+export function fallbackContactUrls(finalUrl, language) {
+    let origin;
+    try {
+        origin = new URL(finalUrl).origin;
+    } catch {
+        return [];
+    }
+    const lang = String(language || '').slice(0, 2);
+    const paths = FALLBACK_CONTACT_PATHS[lang] ?? FALLBACK_CONTACT_PATHS.default;
+    return paths.map((p) => `${origin}${p}`);
 }
