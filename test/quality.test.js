@@ -649,7 +649,11 @@ describe('Run defaults and packaging', () => {
         assert.equal(actor.output, './output_schema.json');
         assert.ok(actor.defaultRunOptions.timeoutSecs >= 3600);
         assert.equal(spec.default_run_options.timeoutSecs, actor.defaultRunOptions.timeoutSecs);
-        assert.equal(spec.default_run_options.memoryMbytes, 512);
+        // 1024 MB: at 512 MB the 0.125 vCPU share starves concurrency 10 (QA cloud check: 37 request
+        // timeouts and 139 enriched vs 10 and 167 at 1024 MB on the same 252 domains).
+        assert.equal(spec.default_run_options.memoryMbytes, 1024);
+        assert.equal(actor.defaultRunOptions.memoryMbytes, spec.default_run_options.memoryMbytes);
+        assert.equal(actor.defaultMemoryMbytes, spec.default_run_options.memoryMbytes);
         // Benchmark latency: p95 20.8 s per domain. Even if every domain took p95, 250 domains finish
         // in 250 * 20.8 / concurrency seconds — far below the default timeout.
         const worstCaseSecs = (250 * 20.8) / DEFAULT_MAX_CONCURRENCY;

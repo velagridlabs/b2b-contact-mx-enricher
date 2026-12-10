@@ -16,12 +16,13 @@
   "monetization_notes": [
     "Remove the synthetic 'apify-default-dataset-item' event: with it enabled, free failed rows would be billed.",
     "If the price changes, update the README pricing table to match.",
-    "Default run options must be applied on the Actor via PUT /v2/acts/{actorId} defaultRunOptions (timeoutSecs 3600): the 2026-12-09 benchmark ran at the platform's 300 s default and left 51/252 domains unprocessed. At the default concurrency of 10 a 3600 s run holds well over 1,000 domains."
+    "Default run options must be applied on the Actor via PUT /v2/acts/{actorId} defaultRunOptions (timeoutSecs 3600): the 2026-12-09 benchmark ran at the platform's 300 s default and left 51/252 domains unprocessed. At the default concurrency of 10 a 3600 s run holds well over 1,000 domains.",
+    "Default memory is 1024 MB (QA cloud check 2026-12-10, same 252-domain benchmark sample): at 512 MB the 0.125 vCPU share starves the event loop at concurrency 10, so 37 domains hit the 12 s request timeout and only 139 were enriched (134 of 165 benchmark-useful). At 1024 MB / concurrency 10: 167 enriched (160 of 165), 10 timeouts, 235 s, peak 277 MiB. At 512 MB / concurrency 6: 165 enriched, 495 s."
   ],
   "environment_variables": [],
   "default_run_options": {
     "build": "latest",
-    "memoryMbytes": 512,
+    "memoryMbytes": 1024,
     "timeoutSecs": 3600
   },
   "test_input": {
