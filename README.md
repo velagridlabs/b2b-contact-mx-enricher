@@ -1,5 +1,7 @@
 # B2B Website Contact, Tech Stack & MX/SPF/DMARC Enricher
 
+> **Public Beta:** Verify critical outputs independently while active hardening is underway.
+
 **Predictable per-domain B2B lead enrichment — contacts, 100 B2B technologies, hiring (ATS) and pricing/security buying-intent signals, live MX/SPF/DKIM/DMARC/BIMI/MTA-STS deliverability checks, and AI/GEO readiness (`llms.txt`, `robots.txt`, `sitemap.xml`) in one fast run.**
 
 Built by **VelaGrid Labs** · Predictable Pay-per-Event (`$0.002` / domain) · Bulk paste & scheduled runs · Zero-maintenance hosted pipeline · Workflow & MCP-ready for AI Agents.
