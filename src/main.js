@@ -5,6 +5,13 @@ import { Actor, log } from 'apify';
 import { crawlDomain, buildFailureRecord } from './crawler.js';
 import { createDnsCache } from './dns_auth.js';
 import { normalizeTargetDomain } from './ssrf.js';
+import {
+    chargeIdempotencyKey,
+    createRunControl,
+    createSerialPersister,
+    registerShutdownHandlers,
+    scheduleTimeoutGuard,
+} from './run_state.js';
 
 export const CHARGE_EVENT_NAME = 'domain-enriched';
 
@@ -198,7 +205,7 @@ export function parseActorInput(rawInput) {
  * Canonical identity of an input, used for deduplication and for resuming restarted runs.
  * @param {string} raw
  */
-function inputKey(raw) {
+export function inputKey(raw) {
     try {
         return `domain:${normalizeTargetDomain(raw).domain}`;
     } catch {
@@ -231,23 +238,102 @@ export function deduplicateInputs(domains) {
     return { items, duplicateCount };
 }
 
+export const STATE_KEY = 'PROCESSED_DOMAINS';
+export const SUMMARY_KEY = 'RUN_SUMMARY';
+
+/**
+ * Normalize a persisted PROCESSED_DOMAINS record (or nothing) into the cumulative ledger shape.
+ * `done[inputKey]` is one of:
+ * - `'enriched'`: row delivered and charge recorded (never charged or delivered again);
+ * - `'failed'`: free failure row delivered;
+ * - `'delivering'`: about to push the row (on resume, the dataset tells whether it landed);
+ * - `'delivered'`: row delivered, charge not confirmed (settled on resume with the same
+ *   idempotency key, which the platform deduplicates within the run);
+ * - `true`: finished in a version that did not record the outcome.
+ * @param {any} raw
+ */
+export function normalizeState(raw) {
+    const state = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    if (!state.done || typeof state.done !== 'object') state.done = {};
+    for (const field of ['enriched', 'failed', 'charged', 'segments']) {
+        if (!Number.isFinite(state[field])) state[field] = 0;
+    }
+    return state;
+}
+
+/**
+ * Cumulative run summary (RUN_SUMMARY). Built from the persisted ledger, so a resurrected or
+ * migrated run reports totals for the whole run, not only its last segment.
+ */
+export function buildRunSummary({
+    input,
+    state,
+    stats = {},
+    status,
+    startedAt,
+    now = Date.now,
+    platformChargedEventCount = null,
+}) {
+    const { items: uniqueInputs, duplicateCount } = deduplicateInputs(input.domains);
+    let processed = 0;
+    let awaitingChargeConfirmation = 0;
+    for (const raw of uniqueInputs) {
+        const value = state.done[inputKey(raw)];
+        if (value === undefined) continue;
+        processed += 1;
+        if (value === 'delivered') awaitingChargeConfirmation += 1;
+    }
+    const remainingDomains = uniqueInputs.length - processed;
+    return {
+        status,
+        totalInputDomains: input.domains.length,
+        uniqueDomains: uniqueInputs.length,
+        duplicatesRemoved: duplicateCount,
+        processedDomains: processed,
+        remainingDomains,
+        enrichedCount: state.enriched,
+        failedCount: state.failed,
+        chargedCount: state.charged,
+        platformChargedEventCount,
+        awaitingChargeConfirmation,
+        skippedDueToBudget: stats.chargeLimitReached ? remainingDomains : 0,
+        chargeLimitReached: stats.chargeLimitReached ?? false,
+        interruptedInThisSegment: stats.interrupted ?? 0,
+        runSegments: state.segments,
+        durationMs: now() - startedAt,
+        updatedAt: new Date(now()).toISOString(),
+        finishedAt: status === 'running' ? null : new Date(now()).toISOString(),
+        ...(input.domainsText ? { domainsText: input.domainsText } : {}),
+    };
+}
+
 /**
  * Execute bounded-concurrency enrichment with strict Pay-per-Event billing semantics:
- * - Charges `domain-enriched` (count: 1) ONLY after a domain is successfully enriched.
+ * - Charges `domain-enriched` (count: 1) ONLY after a domain is successfully enriched and its row
+ *   delivered, with a deterministic per-run, per-domain idempotency key.
  * - Never charges for invalid, SSRF-blocked, DNS-failed, or unreachable domains.
- * - Respects `eventChargeLimitReached` and stops processing immediately when budget is reached.
- *   (The budget check and `chargeFn` call have no `await` between them, so concurrent workers
- *   cannot both spend the last unit.)
- * - Records finished domains in `state`, so a migrated/resurrected run never bills one twice.
+ * - Respects `eventChargeLimitReached` and stops processing when the budget is reached. The budget
+ *   check reserves a unit synchronously and the reservation is handed to `chargeFn` without an
+ *   `await` in between, so concurrent workers cannot both spend the last unit.
+ * - Crash-safe ledger in `state`, persisted (`persist`) right after every billing step:
+ *     persist `delivering` -> push row (with retries) -> charge -> persist `enriched`.
+ *   A run killed at any point is resumed without charging or re-delivering any domain it already
+ *   billed: rows that landed are found with `findDeliveredRows` and only settled (charged with the
+ *   same idempotency key, deduplicated by the platform within the run), never pushed twice.
  *
  * @param {{
  *   input: ReturnType<typeof parseActorInput>,
  *   enrichFn?: typeof crawlDomain,
- *   chargeFn?: (opts: { eventName: string, count: number }) => Promise<{ eventChargeLimitReached: boolean, chargedCount: number }>,
+ *   chargeFn?: (opts: { eventName: string, count: number, idempotencyKey?: string }) => Promise<{ eventChargeLimitReached: boolean, chargedCount: number }>,
  *   pushDataFn?: (item: any) => Promise<void>,
  *   isPayPerEvent?: boolean,
  *   getRemainingChargeable?: () => number,
- *   state?: { done?: Record<string, boolean> },
+ *   state?: Record<string, any>,
+ *   persist?: () => Promise<void>,
+ *   findDeliveredRows?: ((keys: Set<string>) => Promise<Map<string, string>>) | null,
+ *   idempotencyKey?: (key: string) => string,
+ *   control?: ReturnType<typeof createRunControl>,
+ *   stats?: Record<string, any>,
  * }} deps
  */
 export async function runEnrichmentPipeline({
@@ -258,31 +344,165 @@ export async function runEnrichmentPipeline({
     isPayPerEvent = false,
     getRemainingChargeable = () => Infinity,
     state = {},
+    persist = async () => {},
+    findDeliveredRows = null,
+    idempotencyKey = (key) => chargeIdempotencyKey(null, CHARGE_EVENT_NAME, key),
+    control = createRunControl(),
+    stats = {},
 }) {
     const startedAt = Date.now();
-    const { items: uniqueInputs, duplicateCount } = deduplicateInputs(input.domains);
+    const { items: uniqueInputs } = deduplicateInputs(input.domains);
     const dnsCache = createDnsCache();
-    state.done ??= {};
-    const pendingInputs = uniqueInputs.filter((raw) => !state.done[inputKey(raw)]);
+    normalizeState(state);
+    stats.interrupted = 0;
+    stats.chargeLimitReached = false;
 
     let fatalError = null;
     let nextIndex = 0;
-    let chargeLimitReached = isPayPerEvent && getRemainingChargeable() <= 0;
-    let enrichedCount = 0;
-    let failedCount = 0;
-    let chargedCount = 0;
-    let skippedDueToBudget = 0;
+    // Budget units promised to domains inside the billing section but not yet passed to chargeFn
+    let reserved = 0;
 
-    if (chargeLimitReached) {
+    const remainingChargeable = () => (isPayPerEvent ? getRemainingChargeable() : Infinity);
+    const limitReached = () => {
+        stats.chargeLimitReached = true;
+    };
+
+    const recordCharge = async (key, chargeResult, label) => {
+        const chargedCount = chargeResult?.chargedCount ?? 0;
+        if (isPayPerEvent && chargedCount === 0) {
+            limitReached();
+            log.info(`Spending limit prevented charging "${label}"; its row stays free of charge.`);
+        }
+        state.done[key] = 'enriched';
+        state.charged += chargedCount;
+        await persist();
+        if (chargeResult?.eventChargeLimitReached) limitReached();
+    };
+
+    // Resume, step 1: domains killed around their push. Only the dataset knows whether the row landed.
+    const unsure = Object.keys(state.done).filter((key) => state.done[key] === 'delivering');
+    if (unsure.length > 0) {
+        /** @type {Map<string, string>} */
+        let landed = new Map();
+        if (findDeliveredRows) {
+            try {
+                landed = await findDeliveredRows(new Set(unsure));
+            } catch (err) {
+                log.warning(`Could not check the dataset for rows delivered before the restart (${err?.message || err}); re-enriching those domains (charges stay idempotent).`);
+            }
+        }
+        for (const key of unsure) {
+            const rowStatus = landed.get(key);
+            if (rowStatus === 'enriched') {
+                state.done[key] = 'delivered';
+                state.enriched += 1;
+            } else if (rowStatus === 'failed') {
+                state.done[key] = 'failed';
+                state.failed += 1;
+            } else {
+                delete state.done[key];
+            }
+        }
+        await persist();
+    }
+
+    // Resume, step 2: settle domains whose rows were delivered but whose charge was unconfirmed
+    for (const [key, status] of Object.entries(state.done)) {
+        if (status !== 'delivered') continue;
+        if (stats.chargeLimitReached || control.hardStopped) break;
+        if (remainingChargeable() <= 0) {
+            limitReached();
+            break;
+        }
+        // A platform error here fails the run; the domain stays `delivered` for the next resume
+        const chargeResult = await chargeFn({ eventName: CHARGE_EVENT_NAME, count: 1, idempotencyKey: idempotencyKey(key) });
+        await recordCharge(key, chargeResult, key);
+    }
+
+    const pendingInputs = uniqueInputs.filter((raw) => !Object.hasOwn(state.done, inputKey(raw)));
+    if (pendingInputs.length > 0 && remainingChargeable() <= 0) {
+        limitReached();
         log.warning('Pay-per-event spending limit is already reached before processing started.');
     }
+
+    /**
+     * Deliver a free failure row exactly once.
+     * @param {string} key
+     * @param {any} record
+     */
+    const commitFailure = async (key, record) => {
+        state.done[key] = 'delivering';
+        await persist();
+        try {
+            await pushWithRetry(pushDataFn, record);
+        } catch (err) {
+            delete state.done[key];
+            await persist();
+            throw err;
+        }
+        state.done[key] = 'failed';
+        state.failed += 1;
+        await persist();
+    };
+
+    /**
+     * Deliver, charge and record one enriched domain. Runs to completion once entered.
+     * @param {string} key
+     * @param {any} result
+     */
+    const commitEnriched = async (key, result) => {
+        let released = false;
+        const release = () => {
+            if (!released) {
+                released = true;
+                reserved -= 1;
+            }
+        };
+        try {
+            state.done[key] = 'delivering';
+            await persist();
+            try {
+                // A billed row must reach the dataset: retry transient platform errors
+                await pushWithRetry(pushDataFn, result);
+            } catch (err) {
+                // Delivery failed for good: nothing is charged and the domain stays pending
+                delete state.done[key];
+                await persist();
+                throw err;
+            }
+
+            let chargePromise;
+            try {
+                // Called synchronously: the SDK takes the unit out of the budget before its first await
+                chargePromise = chargeFn({ eventName: CHARGE_EVENT_NAME, count: 1, idempotencyKey: idempotencyKey(key) });
+            } finally {
+                release();
+            }
+            let chargeResult;
+            try {
+                chargeResult = await chargePromise;
+            } catch (err) {
+                // The platform may have registered the charge before the client call failed: the row
+                // is delivered, the domain stays `delivered` (settled idempotently on resume) and the
+                // run fails so the platform error is visible.
+                state.done[key] = 'delivered';
+                state.enriched += 1;
+                await persist();
+                throw err;
+            }
+            state.enriched += 1;
+            await recordCharge(key, chargeResult, result.domain);
+        } finally {
+            release();
+        }
+    };
 
     const workerCount = Math.min(input.maxConcurrency, Math.max(1, pendingInputs.length));
 
     const runWorker = async () => {
-        while (!fatalError) {
-            if (chargeLimitReached || (isPayPerEvent && getRemainingChargeable() <= 0)) {
-                chargeLimitReached = true;
+        while (!fatalError && !control.stopped) {
+            if (stats.chargeLimitReached || remainingChargeable() <= 0) {
+                limitReached();
                 break;
             }
 
@@ -290,6 +510,7 @@ export async function runEnrichmentPipeline({
             if (idx >= pendingInputs.length) break;
 
             const rawDomain = pendingInputs[idx];
+            const key = inputKey(rawDomain);
 
             let result;
             try {
@@ -302,73 +523,45 @@ export async function runEnrichmentPipeline({
                     dnsCache,
                 });
             } catch (err) {
-                log.warning(`Unexpected error enriching "${rawDomain}": ${err.message}`);
-                failedCount += 1;
-                await pushDataFn(buildFailureRecord({
+                result = buildFailureRecord({
                     input: rawDomain,
                     domain: rawDomain,
                     errorCode: 'UNEXPECTED_ERROR',
                     error: err.message,
-                }));
-                state.done[inputKey(rawDomain)] = true;
-                continue;
+                });
+                log.warning(`Unexpected error enriching "${rawDomain}": ${err.message}`);
+            }
+
+            if (control.hardStopped) {
+                // Shutdown in progress: leave the domain pending so a resume enriches and bills it once
+                stats.interrupted += 1;
+                break;
             }
 
             if (result.status !== 'enriched') {
                 // Invalid, SSRF-blocked, or unreachable domain — DO NOT CHARGE
-                failedCount += 1;
-                log.warning(`Skipped billing for "${rawDomain}" (${result.errorCode}: ${result.error})`);
-                await pushDataFn(result);
-                state.done[inputKey(rawDomain)] = true;
+                if (result.errorCode !== 'UNEXPECTED_ERROR') {
+                    log.warning(`Skipped billing for "${rawDomain}" (${result.errorCode}: ${result.error})`);
+                }
+                await control.track(commitFailure(key, result));
                 continue;
             }
 
-            // Re-check budget right before charging to prevent concurrent over-charging
-            if (chargeLimitReached || (isPayPerEvent && getRemainingChargeable() <= 0)) {
-                chargeLimitReached = true;
-                skippedDueToBudget += 1;
+            // Budget gate: no await between this check and the reservation
+            if (stats.chargeLimitReached || remainingChargeable() - reserved <= 0) {
+                limitReached();
                 log.info(`Budget limit reached before billing "${result.domain}"; stopping further processing.`);
                 break;
             }
-
-            let chargeResult;
-            try {
-                chargeResult = await chargeFn({
-                    eventName: CHARGE_EVENT_NAME,
-                    count: 1,
-                });
-            } catch (err) {
-                // The platform may have registered the charge before the client call failed
-                // (e.g. an API timeout): deliver the row, mark it done, then fail the run.
-                state.done[inputKey(rawDomain)] = true;
-                await pushWithRetry(pushDataFn, result).catch(() => {});
-                throw err;
-            }
-
-            if (chargeResult?.eventChargeLimitReached) {
-                chargeLimitReached = true;
-            }
-
-            if (isPayPerEvent && (chargeResult?.chargedCount ?? 0) === 0) {
-                chargeLimitReached = true;
-                skippedDueToBudget += 1;
-                log.info(`Spending limit prevented charging "${result.domain}"; item omitted.`);
-                break;
-            }
-
-            chargedCount += chargeResult?.chargedCount ?? 0;
-            enrichedCount += 1;
-            // Mark as billed before pushing: a restart must never charge this domain again
-            state.done[inputKey(rawDomain)] = true;
-            // A billed row must reach the dataset: retry transient platform errors
-            await pushWithRetry(pushDataFn, result);
+            reserved += 1;
+            await control.track(commitEnriched(key, result));
 
             log.info(
-                `Enriched ${result.domain} | pages=${result.pagesCrawledCount} | emails=${result.emailList.length} | `
-                + `mx=${result.emailProvider ?? 'n/a'} | tech=${result.techStack.length}`,
+                `Enriched ${result.domain} | pages=${result.pagesCrawledCount} | emails=${result.emailList?.length ?? 0} | `
+                + `mx=${result.emailProvider ?? 'n/a'} | tech=${result.techStack?.length ?? 0}`,
             );
 
-            if (chargeLimitReached) {
+            if (stats.chargeLimitReached) {
                 log.info('Event charge limit reached — halting remaining domains cleanly.');
                 break;
             }
@@ -382,20 +575,150 @@ export async function runEnrichmentPipeline({
     await Promise.all(workers);
     if (fatalError) throw fatalError;
 
-    const remainingUnprocessed = Math.max(0, pendingInputs.length - nextIndex) + skippedDueToBudget;
+    return buildRunSummary({
+        input,
+        state,
+        stats,
+        status: control.stopReason ?? 'completed',
+        startedAt,
+    });
+}
 
-    return {
-        totalInputDomains: input.domains.length,
-        uniqueDomains: uniqueInputs.length,
-        duplicatesRemoved: duplicateCount,
-        enrichedCount,
-        failedCount,
-        chargedCount,
-        skippedDueToBudget: remainingUnprocessed,
-        chargeLimitReached,
-        durationMs: Date.now() - startedAt,
-        ...(input.domainsText ? { domainsText: input.domainsText } : {}),
+/**
+ * Find rows of the given domains among the newest dataset rows (input key -> row status). Used only
+ * on resume, for the few domains (at most the concurrency) whose push was in flight when the
+ * previous segment died.
+ * @param {Set<string>} keys
+ * @param {{ pageSize?: number, maxRows?: number }} [options]
+ * @returns {Promise<Map<string, string>>}
+ */
+export async function findDeliveredDomainRows(keys, { pageSize = 1000, maxRows = 10_000 } = {}) {
+    const dataset = await Actor.openDataset();
+    const found = new Map();
+    for (let offset = 0; offset < maxRows && found.size < keys.size; offset += pageSize) {
+        const { items } = await dataset.getData({ desc: true, offset, limit: pageSize, fields: ['input', 'status'] });
+        for (const row of items) {
+            const key = inputKey(String(row?.input ?? ''));
+            if (keys.has(key) && !found.has(key)) found.set(key, row.status === 'enriched' ? 'enriched' : 'failed');
+        }
+        if (items.length < pageSize) break;
+    }
+    return found;
+}
+
+/**
+ * One run segment (a fresh start, a resurrect or a post-migration restart), with every platform
+ * dependency injected: loads the ledger, registers shutdown handlers and the timeout guard, runs
+ * the pipeline and always leaves a durable PROCESSED_DOMAINS and a cumulative RUN_SUMMARY behind.
+ */
+export async function executeRun({
+    input,
+    isPayPerEvent,
+    enrichFn,
+    chargeFn,
+    pushDataFn,
+    getValue,
+    setValue,
+    on = () => {},
+    getRemainingChargeable = () => Infinity,
+    getChargedEventCount = null,
+    findDeliveredRows = null,
+    runId = null,
+    timeoutAt = null,
+    now = Date.now,
+    summaryIntervalMs = 5_000,
+}) {
+    const startedAt = now();
+    const state = normalizeState(await getValue(STATE_KEY));
+    state.segments += 1;
+    if (state.segments > 1) {
+        log.info(`Resuming run (segment ${state.segments}): ${Object.keys(state.done).length} domains already processed, ${state.charged} events already charged. They will not be charged again.`);
+    }
+
+    const control = createRunControl();
+    const stats = {};
+    let status = 'running';
+
+    const statePersister = createSerialPersister({
+        write: (snapshot) => setValue(STATE_KEY, snapshot),
+        snapshot: () => state,
+        logger: log,
+        label: STATE_KEY,
+    });
+    const currentSummary = () => buildRunSummary({
+        input,
+        state,
+        stats,
+        status: control.stopReason ?? status,
+        startedAt,
+        now,
+        platformChargedEventCount: isPayPerEvent && getChargedEventCount ? getChargedEventCount() : null,
+    });
+    const summaryPersister = createSerialPersister({
+        write: (snapshot) => setValue(SUMMARY_KEY, snapshot),
+        snapshot: currentSummary,
+        logger: log,
+        label: SUMMARY_KEY,
+    });
+
+    registerShutdownHandlers({
+        on,
+        control,
+        flushState: statePersister.flush,
+        flushSummary: summaryPersister.flush,
+        logger: log,
+    });
+    const cancelTimeoutGuard = scheduleTimeoutGuard({
+        timeoutAt,
+        control,
+        logger: log,
+        now,
+        onHardStop: async () => {
+            await control.drain();
+            await statePersister.flushSafe();
+            await summaryPersister.flushSafe();
+        },
+    });
+
+    // State after every billing step; the summary at start and then at most every few seconds, so
+    // even a hard kill leaves a recent cumulative RUN_SUMMARY behind
+    let lastSummaryAt = now();
+    const persist = async () => {
+        await statePersister.flushSafe();
+        if (now() - lastSummaryAt >= summaryIntervalMs) {
+            lastSummaryAt = now();
+            summaryPersister.flushSafe();
+        }
     };
+
+    await statePersister.flushSafe();
+    await summaryPersister.flushSafe();
+    try {
+        await runEnrichmentPipeline({
+            input,
+            enrichFn,
+            chargeFn,
+            pushDataFn,
+            isPayPerEvent,
+            getRemainingChargeable,
+            state,
+            persist,
+            findDeliveredRows,
+            idempotencyKey: (key) => chargeIdempotencyKey(runId, CHARGE_EVENT_NAME, key),
+            control,
+            stats,
+        });
+        status = 'completed';
+    } catch (err) {
+        status = 'failed';
+        throw err;
+    } finally {
+        cancelTimeoutGuard();
+        await statePersister.flushSafe();
+        await summaryPersister.flushSafe();
+    }
+
+    return currentSummary();
 }
 
 export async function main() {
@@ -423,6 +746,7 @@ export async function main() {
 
         const chargingManager = Actor.getChargingManager();
         const pricingInfo = chargingManager.getPricingInfo();
+        const env = Actor.getEnv();
 
         log.info(
             `Starting B2B Contact, Tech Stack & MX/SPF/DMARC Enricher (VelaGrid Labs) | `
@@ -430,24 +754,38 @@ export async function main() {
             + `concurrency=${input.maxConcurrency}, ppe=${pricingInfo.isPayPerEvent}`,
         );
 
-        // Persisted on `migrating` / `persistState`, restored after a migration or resurrection
-        const state = await Actor.useState('PROCESSED_DOMAINS', { done: {} });
-
-        const summary = await runEnrichmentPipeline({
+        const summary = await executeRun({
             input,
-            state,
             isPayPerEvent: pricingInfo.isPayPerEvent,
+            enrichFn: crawlDomain,
+            chargeFn: (opts) => Actor.charge(opts),
+            pushDataFn: (item) => Actor.pushData(item),
+            // PROCESSED_DOMAINS is written right after every charge, not only on the periodic event
+            getValue: (key) => Actor.getValue(key),
+            setValue: (key, value) => Actor.setValue(key, value),
+            on: (event, handler) => Actor.on(event, handler),
             getRemainingChargeable: () =>
                 chargingManager.calculateMaxEventChargeCountWithinLimit(CHARGE_EVENT_NAME),
+            getChargedEventCount: () => chargingManager.getChargedEventCount(CHARGE_EVENT_NAME),
+            findDeliveredRows: findDeliveredDomainRows,
+            runId: env.actorRunId,
+            timeoutAt: env.timeoutAt,
         });
 
-        await Actor.setValue('RUN_SUMMARY', summary);
-
         log.info(
-            `Run finished in ${summary.durationMs}ms | enriched=${summary.enrichedCount}, `
+            `Run ${summary.status} in ${summary.durationMs}ms | enriched=${summary.enrichedCount}, `
             + `failed(unbilled)=${summary.failedCount}, charged=${summary.chargedCount}, `
-            + `duplicatesSkipped=${summary.duplicatesRemoved}, limitReached=${summary.chargeLimitReached}`,
+            + `remaining=${summary.remainingDomains}, duplicatesSkipped=${summary.duplicatesRemoved}, `
+            + `limitReached=${summary.chargeLimitReached}, segments=${summary.runSegments}`,
         );
+
+        if (summary.status === 'timeout' && summary.remainingDomains > 0) {
+            await Actor.exit(
+                `Stopped before the run timeout: ${summary.processedDomains}/${summary.uniqueDomains} domains processed. `
+                + 'Resurrect the run or raise its timeout to continue; already billed domains are never charged again.',
+            );
+            return;
+        }
     } catch (err) {
         // `Actor.exit()` terminates the process, so a `finally` would report crashes as SUCCEEDED
         log.exception(err, 'Run failed');

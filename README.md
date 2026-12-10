@@ -266,6 +266,8 @@ This Actor uses Apify's transparent **Pay-per-Event (PPE)** billing model:
 ### Fair-Billing Guarantees
 - **No charge for failed domains:** Invalid inputs, unreachable websites, HTTP 4xx/5xx errors, DNS failures, and SSRF-blocked targets emit a diagnostic `status: "failed"` record and are **never charged**. Invalid or blocked entries in `domainsText` are dropped before enrichment and cost nothing.
 - **Automatic deduplication:** Submitting `stripe.com` and `https://www.stripe.com/` in the same run enriches and bills `stripe.com` only **once**.
+- **No double billing on Resurrect:** progress (`PROCESSED_DOMAINS`) is saved to the key-value store right after every charge, and each charge carries a per-run, per-domain idempotency key, so a crashed, aborted, timed-out or migrated run that you **Resurrect** skips every domain it already billed and never writes its row twice.
+- **Cumulative run summary:** `RUN_SUMMARY` is written at start, during the run, on abort, migration and shortly before the run timeout, and always reports totals for the whole run (including resurrected segments): processed, enriched, failed and charged domains.
 - **Strict spending cap:** Honors Apify's `maxTotalChargeUsd` budget limit immediately via `eventChargeLimitReached` — halting further enrichment cleanly the moment your budget is reached.
 
 ---

@@ -12,7 +12,7 @@
     "runSummary": {
       "type": "string",
       "title": "Run Summary",
-      "description": "JSON summary of the enrichment run (input counts, deduplication, enriched/failed/charged counts, budget status, and duration) stored under RUN_SUMMARY in the default key-value store.",
+      "description": "Cumulative JSON summary of the enrichment run across resurrected or migrated segments (status, input counts, deduplication, processed/remaining, enriched/failed/charged counts, budget status, and duration) stored under RUN_SUMMARY in the default key-value store.",
       "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/RUN_SUMMARY"
     }
   }
