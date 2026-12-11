@@ -7,6 +7,7 @@ import { createDnsCache } from './dns_auth.js';
 import { createTagContainerCache } from './tech_stack.js';
 import { applyBillingGate } from './quality.js';
 import { normalizeTargetDomain } from './ssrf.js';
+import { resolveConcurrency, runMemoryMbytes } from './memory.js';
 import {
     chargeIdempotencyKey,
     createRunControl,
@@ -52,7 +53,7 @@ function clampInt(val, min, max, fallback) {
 
 // Bulk `domainsText` bounds: hostile or accidental megabyte pastes must not cause unbounded work
 export const MAX_DOMAINS_TEXT_CHARS = 500_000;
-/** Default parallel domains (benchmark: 232 MB peak and ~8% CPU at 6, so 10 fits the default 512 MB). */
+/** Default parallel domains: runs cleanly at the default 1024 MB; lowered on smaller runs (see memory.js). */
 export const DEFAULT_MAX_CONCURRENCY = 10;
 export const MAX_DOMAINS_TEXT_TOKENS = 20_000;
 export const MAX_DOMAINS_TEXT_DOMAINS = 10_000;
@@ -278,6 +279,7 @@ export function buildRunSummary({
     startedAt,
     now = Date.now,
     platformChargedEventCount = null,
+    concurrency = null,
 }) {
     const { items: uniqueInputs, duplicateCount } = deduplicateInputs(input.domains);
     let processed = 0;
@@ -310,6 +312,7 @@ export function buildRunSummary({
         durationMs: now() - startedAt,
         updatedAt: new Date(now()).toISOString(),
         finishedAt: status === 'running' ? null : new Date(now()).toISOString(),
+        ...(concurrency ? { concurrency: { ...concurrency } } : {}),
         ...(input.domainsText ? { domainsText: input.domainsText } : {}),
     };
 }
@@ -645,6 +648,7 @@ export async function executeRun({
     timeoutAt = null,
     now = Date.now,
     summaryIntervalMs = 5_000,
+    concurrency = null,
 }) {
     const startedAt = now();
     const state = normalizeState(await getValue(STATE_KEY));
@@ -671,6 +675,7 @@ export async function executeRun({
         startedAt,
         now,
         platformChargedEventCount: isPayPerEvent && getChargedEventCount ? getChargedEventCount() : null,
+        concurrency,
     });
     const summaryPersister = createSerialPersister({
         write: (snapshot) => setValue(SUMMARY_KEY, snapshot),
@@ -766,10 +771,22 @@ export async function main() {
         const pricingInfo = chargingManager.getPricingInfo();
         const env = Actor.getEnv();
 
+        // Small runs get proportionally little CPU: cap the parallel domains so they do not starve
+        const concurrency = resolveConcurrency(input.maxConcurrency, runMemoryMbytes(process.env, env.memoryMbytes));
+        input.maxConcurrency = concurrency.effective;
+        if (concurrency.clamped) {
+            log.warning(
+                `maxConcurrency ${concurrency.requested} lowered to ${concurrency.effective}: `
+                + `${concurrency.memoryMbytes} MB of run memory sustains ${concurrency.memoryCap} domains in parallel. `
+                + 'Give the run 1024 MB or more to enrich more domains at once.',
+            );
+        }
+
         log.info(
             `Starting B2B Contact, Tech Stack & MX/SPF/DMARC Enricher (VelaGrid Labs) | `
             + `inputs=${input.domains.length}, maxPages=${input.maxPagesPerDomain}, `
-            + `concurrency=${input.maxConcurrency}, ppe=${pricingInfo.isPayPerEvent}`,
+            + `concurrency=${concurrency.effective} (requested ${concurrency.requested}, memory cap ${concurrency.memoryCap} `
+            + `at ${concurrency.memoryMbytes ?? 'unknown'} MB), ppe=${pricingInfo.isPayPerEvent}`,
         );
 
         const summary = await executeRun({
@@ -788,6 +805,7 @@ export async function main() {
             findDeliveredRows: findDeliveredDomainRows,
             runId: env.actorRunId,
             timeoutAt: env.timeoutAt,
+            concurrency,
         });
 
         log.info(

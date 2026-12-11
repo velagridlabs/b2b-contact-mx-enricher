@@ -99,7 +99,7 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
 | `verifyDnsAuth` | `boolean` | `true` | Run live MX, SPF, DKIM, DMARC, BIMI, MTA-STS, email provider, and per-email MX/disposable/role checks. |
 | `detectTechStack` | `boolean` | `true` | Detect 100 B2B technologies (incl. hiring ATS) from HTML, scripts, links, meta tags, and HTTP headers. |
 | `checkAiReadiness` | `boolean` | `true` | Inspect `/llms.txt`, `/robots.txt` AI bot directives, and `sitemap.xml`. |
-| `maxConcurrency` | `integer` (`1–20`) | `10` | Parallel domains enriched concurrently. |
+| `maxConcurrency` | `integer` (`1–20`) | `10` | Parallel domains enriched concurrently. Runs below 1024 MB get proportionally less CPU, so the Actor caps this automatically (6 at 512 MB, 3 at 256 MB) and records `requested`, `effective`, `memoryMbytes` and `memoryCap` under `concurrency` in `RUN_SUMMARY`. |
 | `requestTimeoutMs` | `integer` (`3000–30000`) | `12000` | Per-request HTTP timeout in milliseconds. |
 
 At least one valid domain must be supplied via `domains` and/or `domainsText`. Existing `domains`-only inputs behave exactly as before.
