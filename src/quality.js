@@ -280,14 +280,17 @@ const CHALLENGE_HTML_MARKERS = [
     { vendor: 'Sucuri', re: /Sucuri WebSite Firewall - (?:Access Denied|CloudProxy)|sucuri_cloudproxy_js/i },
     { vendor: 'Variti', re: /variti\.(?:net|com)\/[^"'\s]{0,80}(?:challenge|captcha)|vtc_challenge/i },
     { vendor: 'Qrator', re: /qrator[^"'\s]{0,40}\/(?:challenge|captcha)|__qrator/i },
+    // Anubis (TecharoHQ) proof-of-work interstitial: its JSON challenge script, version tag, static
+    // assets and auth cookie name only exist in the challenge markup, never in article text.
+    { vendor: 'Anubis', re: /<script\b[^>]{0,120}\bid=["']anubis_(?:challenge|version|base_prefix|public_url)["']|\/\.within\.website\/x\/(?:cmd\/anubis|xess)\/|techaro\.lol-anubis-auth|\bx-anubis-[a-z-]{2,30}/i },
     { vendor: 'Yandex SmartCaptcha', re: /\/showcaptcha\?|smartcaptcha\.yandexcloud\.net[\s\S]{0,300}checkbox-captcha/i },
 ];
 
 /** Exact challenge / block page titles. */
-const CHALLENGE_TITLE_RE = /^(?:just a moment\.{0,3}|attention required!?(?: \| cloudflare)?|client challenge|access denied|access to this page has been denied\.?|pardon our interruption\.?|are you a robot\??|are you a human\??|human verification|verify you are human|security check(?:point)?|one more step|please wait\.{0,3}|checking your browser.{0,40}|ddos-guard|bot verification|captcha|request blocked|forbidden|403 forbidden|robot check|вы не робот\??|проверка браузера|подтвердите, что вы не робот|je bent bijna op de pagina die je zoekt.{0,40}|un instant\.{0,3}|einen moment.{0,10}|un momento.{0,10})$/i;
+const CHALLENGE_TITLE_RE = /^(?:just a moment\.{0,3}|attention required!?(?: \| cloudflare)?|client challenge|access denied|access to this page has been denied\.?|pardon our interruption\.?|are you a robot\??|are you a human\??|human verification|verify you are human|security check(?:point)?|one more step|please wait\.{0,3}|checking your browser.{0,40}|ddos-guard|bot verification|making sure you['’]re not a bot!?|captcha|request blocked|forbidden|403 forbidden|robot check|вы не робот\??|проверка браузера|подтвердите, что вы не робот|je bent bijna op de pagina die je zoekt.{0,40}|un instant\.{0,3}|einen moment.{0,10}|un momento.{0,10})$/i;
 
 /** Human-verification phrases (multilingual). Only trusted on thin pages. */
-const CHALLENGE_TEXT_RE = /(?<![a-z0-9])(?:verify (?:that )?you are (?:a )?human|verify you are not a robot|confirm you are (?:a )?human|are you a robot|i(?:'| a)?m not a robot|not a robot|checking (?:if the site connection is secure|your browser before accessing)|enable javascript and cookies to continue|please complete the security check|press (?:&|and) hold|human verification|unusual traffic from your (?:computer|network)|request unsuccessful\. incapsula|access denied[\s\S]{0,120}you don't have permission to access|ddos protection by|verifi[eë]ren dat onze bezoekers echte mensen zijn|bitte best[aä]tigen sie,? dass sie kein (?:roboter|bot) sind|v[ée]rifi(?:ons|er) que vous (?:n['’]êtes pas un robot|êtes humain)|confirma que eres humano|no soy un robot|conferma di non essere un robot)(?![a-z0-9])|вы не робот|подтвердите, что вы не робот|проверка браузера|нам нужно убедиться,? что вы не робот/i;
+const CHALLENGE_TEXT_RE = /(?<![a-z0-9])(?:verify (?:that )?you are (?:a )?human|verify you are not a robot|confirm you are (?:a )?human|are you a robot|i(?:'| a)?m not a robot|not a robot|checking (?:if the site connection is secure|your browser before accessing)|enable javascript and cookies to continue|please complete the security check|press (?:&|and) hold|human verification|making sure you['’]re not a bot|protected by anubis from techaro|unusual traffic from your (?:computer|network)|request unsuccessful\. incapsula|access denied[\s\S]{0,120}you don't have permission to access|ddos protection by|verifi[eë]ren dat onze bezoekers echte mensen zijn|bitte best[aä]tigen sie,? dass sie kein (?:roboter|bot) sind|v[ée]rifi(?:ons|er) que vous (?:n['’]êtes pas un robot|êtes humain)|confirma que eres humano|no soy un robot|conferma di non essere un robot)(?![a-z0-9])|вы не робот|подтвердите, что вы не робот|проверка браузера|нам нужно убедиться,? что вы не робот/i;
 
 /** Domain-parking providers seen in final URLs, scripts or links. */
 const PARKING_URL_RE = /(?:^|\/\/|\.)(?:sedoparking\.com|parkingcrew\.net|bodis\.com|above\.com|parklogic\.com|dsultra\.com|dan\.com|afternic\.com|hugedomains\.com|undeveloped\.com|domainmarket\.com|buydomains\.com|sedo\.com\/search|parked\.com|parkingpage\.namecheap\.com|domainnamesales\.com|uniregistry\.com\/market|squadhelp\.com|atom\.com\/name)(?:[/:?#]|$)/i;
@@ -399,6 +402,26 @@ export function detectJunkPage({ html, title = null, visibleText = '', finalUrl 
         return { status: 'placeholder_page', errorCode: 'PLACEHOLDER_PAGE', reason: 'Homepage is a coming-soon / under-construction placeholder; not billed.' };
     }
     return null;
+}
+
+/**
+ * Social profiles of bot-challenge vendors. A challenge page links to its vendor (the Anubis
+ * footer links to `github.com/TecharoHQ`); that profile is never the lead's, unless the lead is
+ * the vendor itself (matched on the organisational domain).
+ */
+const CHALLENGE_VENDOR_SOCIALS = [
+    { re: /^https:\/\/(?:www\.)?github\.com\/TecharoHQ$/i, owners: ['techaro.lol'] },
+];
+
+/**
+ * Whether a canonical social URL belongs to a bot-challenge vendor rather than the lead.
+ * @param {string | null | undefined} url
+ * @param {string | null} siteOrgDomain
+ */
+export function isChallengeVendorSocial(url, siteOrgDomain = null) {
+    if (typeof url !== 'string' || !url) return false;
+    const hit = CHALLENGE_VENDOR_SOCIALS.find((v) => v.re.test(url));
+    return Boolean(hit && !(siteOrgDomain && hit.owners.includes(siteOrgDomain)));
 }
 
 // ---------------------------------------------------------------------------------------------

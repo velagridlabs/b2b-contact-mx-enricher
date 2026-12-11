@@ -6,13 +6,13 @@
     "overview": {
       "type": "string",
       "title": "Enriched B2B Domains",
-      "description": "Default dataset items containing one enriched record per input domain with verified emails, phones, social profiles, 90+ tech stack detections, live MX/SPF/DMARC authentication, and AI/GEO readiness.",
+      "description": "Default dataset items containing one enriched record per input domain with public on-page emails, phones and social profiles, tech stack detections, live MX/SPF/DMARC authentication, and AI/GEO readiness.",
       "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
     },
     "runSummary": {
       "type": "string",
       "title": "Run Summary",
-      "description": "Cumulative JSON summary of the enrichment run across resurrected or migrated segments (status, input counts, deduplication, processed/remaining, enriched/failed/charged counts, free rows by status, budget status, and duration) stored under RUN_SUMMARY in the default key-value store.",
+      "description": "Cumulative JSON summary of the enrichment run across resurrected or migrated segments, updated during the run, on completion, soft timeout and graceful abort (after a hard kill it holds the last saved snapshot) (status, input counts, deduplication, processed/remaining, enriched/failed/charged counts, free rows by status, budget status, and duration) stored under RUN_SUMMARY in the default key-value store.",
       "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/RUN_SUMMARY"
     }
   }

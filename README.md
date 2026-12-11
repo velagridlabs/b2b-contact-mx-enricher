@@ -32,13 +32,13 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
 
 ## What Data You Get Per Domain
 
-1. **Verified B2B Contacts & Social Profiles**
+1. **Public On-Page Business Contacts & Social Profiles**
    - Extracts emails from `mailto:` links, JSON-LD structured data, Cloudflare `data-cfemail` protection, and human-obfuscated text (`hello [at] company [dot] com`, `(at)`, `AT ... DOT`).
    - Filters out asset filenames (`logo@2x.png`), Sentry DSNs, template placeholders (`example.com`, `nachname@firma.de`), and text glued onto an address at element boundaries (`privacy@acme.com.customers` is repaired to `privacy@acme.com`; an address without a real public suffix is dropped).
-   - Drops vendor, platform and regulator addresses that appear only in privacy / cookie / terms boilerplate. Every email carries `isOnSiteDomain`, so off-site addresses (a parent group, an agency, a free mailbox) are easy to filter.
-   - Captures normalized phone numbers (`tel:`, JSON-LD, international formats written as E.164 `+<digits>`): the national `(0)` is removed, long numbers are never truncated, fax lines are skipped, and the same line in national and international format is listed once. Canonical social profiles: **LinkedIn**, **X/Twitter**, **GitHub**, **Instagram**, **YouTube**, **Facebook**.
+   - Drops most vendor, platform and regulator addresses that appear only in privacy / cookie / terms boilerplate. Some third-party addresses can remain (for example a web agency named in an imprint, or a vendor on a contact page), so every email carries `isOnSiteDomain`: filter on `isOnSiteDomain: true` to keep only addresses on the company's own domain (this also drops legitimate parent-group and free-mailbox addresses).
+   - Captures phone numbers from `tel:` links, JSON-LD and international-format text on the page, skips numbers labelled as fax and drops exact duplicates. Numbers that start with `+` are returned as `+<digits>`; others are kept as written on the site. Phones are not validated or converted to E.164: national formats, `00` prefixes, a trunk `0` after the country code copied from the site's own `tel:` links, and the same line written in two formats can still appear, so normalise with a phone library (for example libphonenumber) if you need strict E.164. Canonical social profiles: **LinkedIn**, **X/Twitter**, **GitHub**, **Instagram**, **YouTube**, **Facebook**.
    - Smart multilingual high-signal link selector targets `/contact`, `/about`, `/team`, `/impressum`, `/imprint`, `/aviso-legal`, `/kontakt`, `/legal`, and `/privacy` — strictly same-site, never wandering into blogs or pagination. When a homepage links to none of them (JavaScript menus), the conventional contact / imprint paths are tried; a deep link that returns 404 falls back to the site root.
-   - **Not the company's site? Not billed.** Bot-protection challenges (Cloudflare, Akamai, Imperva, DataDome, Servicepipe and others; never bypassed), parked or for-sale domains, hosting-company placeholders, coming-soon and maintenance pages are returned as `blocked_challenge`, `parked_domain` or `placeholder_page` with a reason, without the host's contacts, and cost $0.
+   - **Not the company's site? Not billed.** Recognised bot-protection challenges (Cloudflare, Akamai, Imperva, DataDome, Servicepipe, Anubis proof-of-work and others; never bypassed), parked or for-sale domains, hosting-company placeholders, coming-soon and maintenance pages are returned as `blocked_challenge`, `parked_domain` or `placeholder_page` with a reason, without the host's contacts, and cost $0.
 
 2. **Live DNS Authentication & Email Deliverability Signals**
    - Live `MX` resolution with automatic **email provider detection** (Google Workspace, Microsoft 365, Proton Mail, Zoho Mail, Fastmail, Mimecast, Proofpoint, Cloudflare Email Routing, Amazon WorkMail/SES, HEY, Barracuda, Cisco, and more).
@@ -59,7 +59,7 @@ Legacy website contact scrapers bill you **per crawled page**. Point them at a S
 4. **100 B2B Tech Stack Signatures**
    - **CRM & Marketing:** HubSpot, Salesforce/Pardot, Marketo, Klaviyo, Mailchimp, ActiveCampaign, Pipedrive, Apollo.io, Clearbit, 6sense, ZoomInfo, Brevo, Chili Piper, Customer.io.
    - **Support & Live Chat:** Intercom, Drift, Crisp, Zendesk, Freshdesk, Front, Help Scout, Tidio, LiveChat, Gorgias.
-   - **Tags loaded through Google Tag Manager:** the public GTM / Google tag container a site references is read (at most 2 per domain, cached for the whole run), so GA4, Google Ads, Meta Pixel, Microsoft Clarity, LinkedIn Insight, Hotjar, HubSpot, OneTrust, Cookiebot and TikTok Pixel are found even when they are not in the page HTML.
+   - **Tags loaded through Google Tag Manager:** the public GTM / Google tag container a site references is read (at most 2 per domain, cached for the whole run), so GA4, Google Ads, Meta Pixel, Microsoft Clarity, Hotjar, HubSpot, OneTrust, Cookiebot and TikTok Pixel are found even when they are not in the page HTML.
    - **Analytics & Telemetry:** Google Analytics 4, Google Tag Manager, PostHog, Mixpanel, Amplitude, Plausible, Segment, Hotjar, Microsoft Clarity, Fathom, Heap, FullStory, Sentry, Datadog RUM, RudderStack, Pendo, Matomo, Umami.
    - **CMS & Frameworks:** Next.js, Nuxt, Astro, Webflow, Framer, WordPress, Ghost, Shopify, Wix, Squarespace, Drupal, Gatsby, SvelteKit, Remix, Contentful, Sanity, Storyblok, HubSpot CMS.
    - **Payments & Billing:** Stripe, Paddle, Lemon Squeezy, Chargebee, Braintree, PayPal, Adyen, Recurly.
@@ -282,15 +282,15 @@ This Actor uses Apify's transparent **Pay-per-Event (PPE)** billing model:
   | :--- | :--- | :--- |
   | `enriched` | The company's site, with at least one email, phone or social profile | `$0.002` |
   | `no_contact_data` | The site was reached but no email, phone or social profile was found. DNS, tech-stack and intent data are included | free |
-  | `blocked_challenge` | The homepage is a bot-protection challenge or CAPTCHA (never bypassed) | free |
+  | `blocked_challenge` | The homepage is a recognised bot-protection challenge, proof-of-work interstitial or CAPTCHA (never bypassed) | free |
   | `parked_domain` | The domain is parked, for sale, or redirects to a parking page | free |
   | `placeholder_page` | Hosting-company placeholder, default server page, coming-soon or maintenance page | free |
   | `failed` | Invalid input, unreachable website, HTTP 4xx/5xx, DNS failure or SSRF-blocked target | free |
 
-  Junk pages never return the hosting company's contacts as the lead's. Invalid or blocked entries in `domainsText` are dropped before enrichment and cost nothing. `RUN_SUMMARY.notBilledByStatus` counts the free rows by status.
+  Junk pages never return the hosting company's or challenge vendor's contacts as the lead's. Invalid or blocked entries in `domainsText` are dropped before enrichment and cost nothing. `RUN_SUMMARY.notBilledByStatus` counts the free rows by status.
 - **Automatic deduplication:** Submitting `stripe.com` and `https://www.stripe.com/` in the same run enriches and bills `stripe.com` only **once**.
 - **No double billing on Resurrect:** progress (`PROCESSED_DOMAINS`) is saved to the key-value store right after every charge, and each charge carries a per-run, per-domain idempotency key, so a crashed, aborted, timed-out or migrated run that you **Resurrect** skips every domain it already billed and never writes its row twice.
-- **Cumulative run summary:** `RUN_SUMMARY` is written at start, during the run, on abort, migration and shortly before the run timeout, and always reports totals for the whole run (including resurrected segments): processed, enriched, free (by status) and charged domains.
+- **Cumulative run summary:** `RUN_SUMMARY` is written at start, every few seconds during the run, on completion, on a graceful abort or migration and when the run stops shortly before its timeout, and reports totals for the whole run (including resurrected segments): processed, enriched, free (by status) and charged domains. After a hard kill, `RUN_SUMMARY` holds the last snapshot saved before the kill (it may still say `running` and lag a few domains behind), while `PROCESSED_DOMAINS` keeps the exact per-domain billing state that a Resurrect uses to continue with zero duplicate charges.
 - **Strict spending cap:** Honors Apify's `maxTotalChargeUsd` budget limit immediately via `eventChargeLimitReached` — halting further enrichment cleanly the moment your budget is reached.
 
 ---

@@ -1,6 +1,6 @@
 {
   "title": "B2B Website Contact, Tech Stack & MX/SPF/DMARC Enricher Input",
-  "description": "Provide a list of B2B domains or URLs (as an array and/or as bulk text) to enrich. A domain is billed once, only when it returns at least one email, phone or social profile — never per crawled page. Failed domains, bot challenges, parked domains, placeholder pages and sites without contact data are free.",
+  "description": "Provide a list of B2B domains or URLs (as an array and/or as bulk text) to enrich. A domain is billed once, only when it returns at least one email, phone or social profile — never per crawled page. Failed domains, recognised bot challenges, parked domains, placeholder pages and sites without contact data are free.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {

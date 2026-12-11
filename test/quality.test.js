@@ -19,7 +19,7 @@ import {
 } from '../src/tech_stack.js';
 import {
     ROW_STATUS, applyBillingGate, detectJunkPage, hasContactData, organizationalDomain, repairGluedEmail,
-    isPlaceholderEmail, thirdPartyEmailReason, isFaxContext, stripTrunkZero,
+    isPlaceholderEmail, thirdPartyEmailReason, isFaxContext, stripTrunkZero, isChallengeVendorSocial,
 } from '../src/quality.js';
 
 log.setLevel(log.LEVELS.OFF);
@@ -730,11 +730,186 @@ describe('New quality regexes stay linear on hostile input', () => {
         for (const unit of ['+1234567890123456789 ', '+49 (0) 1 / 2 / 3 / 4 / ', 'Fax: +4 ']) {
             within(1_500, `phones ${unit}`, () => extractPhones($, unit.repeat(Math.floor(300_000 / unit.length))));
         }
-        for (const unit of ['coming soon ', 'verify you are human ', 'cdn-cgi/challenge-platform/', '"G-', '\\u003c', 'GTM-ABCD ']) {
+        for (const unit of ['coming soon ', 'verify you are human ', 'cdn-cgi/challenge-platform/', '<script id="anubis_', 'making sure you\'re not a bot ', '/.within.website/x/', '"G-', '\\u003c', 'GTM-ABCD ']) {
             const big = unit.repeat(Math.floor(N / unit.length));
             within(1_500, `junk ${unit}`, () => detectJunkPage({ html: big, title: big.slice(0, 500), visibleText: big, finalUrl: 'https://a.io/', inputDomain: 'a.io' }));
             within(2_000, `tech ${unit}`, () => detectTechStack({ html: `<script>${big}</script>` }));
             within(1_500, `container ${unit}`, () => scanTagManagerContainer(big));
         }
+    });
+});
+
+// =============================================================================================
+// T-054: Anubis proof-of-work challenge pages (2026-12-11 benchmark: local.ch billed, with
+// github.com/TecharoHQ returned as the lead's social profile)
+// =============================================================================================
+describe('Anubis proof-of-work challenge pages are $0 blocked_challenge', () => {
+    const ANUBIS = fixture('localch_anubis.html');
+
+    const ANUBIS_ARTICLE = `<!doctype html><html lang="en"><head><title>How we cut scraper load by 80% — Northwind Hosting blog</title></head><body>
+<nav><a href="/">Home</a><a href="/services">Services</a><a href="/blog">Blog</a><a href="/about">About</a><a href="/contact">Contact</a></nav>
+<article><h1>How we cut scraper load by 80% with Anubis</h1>
+<p>Last spring our customers' Git forges were hammered by AI crawlers. We evaluated several options and settled on Anubis, the open-source proof-of-work firewall by Techaro (source on <a href="https://github.com/TecharoHQ/anubis">GitHub</a>).</p>
+<p>${'Anubis asks each new browser to solve a small proof-of-work puzzle before it can see the page, so a visitor sees a short "Making sure you\'re not a bot!" screen once. Scrapers that request millions of pages pay the cost many times over. '.repeat(8)}</p>
+<p>${'We deployed it in front of Gitea and Forgejo instances, tuned the difficulty per route and monitored false positives for three weeks before rolling it out to every managed customer. '.repeat(6)}</p>
+<pre><code>&lt;script id="anubis_challenge" type="application/json"&gt;...&lt;/script&gt;</code></pre>
+<p>Want the same for your infrastructure? Write to <a href="mailto:sales@northwind-hosting.io">sales@northwind-hosting.io</a> or call <a href="tel:+493012345678">+49 30 12345678</a>.</p>
+</article>
+<footer>Northwind Hosting GmbH · <a href="https://www.linkedin.com/company/northwind-hosting">LinkedIn</a> · <a href="https://github.com/northwind-hosting">GitHub</a></footer>
+</body></html>`;
+
+    it('realistic Anubis interstitial (local.ch) -> blocked_challenge naming Anubis', () => {
+        const verdict = detectJunkPage(pageOf(ANUBIS, 'https://www.local.ch/en', 'local.ch'));
+        assert.equal(verdict?.status, 'blocked_challenge');
+        assert.equal(verdict.errorCode, 'BLOCKED_CHALLENGE');
+        assert.match(verdict.reason, /Anubis/);
+    });
+
+    it('Anubis variants without the markup markers are still recognised (title, footer text, auth cookie)', () => {
+        const titleOnly = '<html><head><title>Making sure you’re not a bot!</title></head><body><h1>Making sure you’re not a bot!</h1><p>Loading...</p></body></html>';
+        assert.equal(detectJunkPage(pageOf(titleOnly, 'https://git.example.org/', 'example.org'))?.status, 'blocked_challenge');
+        const footerOnly = '<html><head><title>git.example.org</title></head><body><p>Loading...</p><p>Protected by Anubis From Techaro. Made with love in Canada.</p></body></html>';
+        assert.equal(detectJunkPage(pageOf(footerOnly, 'https://git.example.org/', 'example.org'))?.status, 'blocked_challenge');
+        const cookie = '<html><head><title>Loading</title><script>document.cookie="techaro.lol-anubis-auth=;"</script></head><body>Loading...</body></html>';
+        assert.equal(detectJunkPage(pageOf(cookie, 'https://git.example.org/', 'example.org'))?.status, 'blocked_challenge');
+    });
+
+    it('a real article that only mentions Anubis (and links TecharoHQ) is not a challenge', () => {
+        assert.equal(detectJunkPage(pageOf(ANUBIS_ARTICLE, 'https://northwind-hosting.io/', 'northwind-hosting.io')), null);
+    });
+
+    it('crawlDomain: Anubis homepage -> blocked_challenge, no contacts, no TecharoHQ social, not crawled further', async () => {
+        const requested = [];
+        const result = await crawlDomain('https://www.local.ch/en', {
+            verifyDnsAuth: false, checkAiReadiness: false,
+            fetchFn: async (url) => {
+                requested.push(url);
+                return htmlResponse('https://www.local.ch/en', ANUBIS);
+            },
+        });
+        assert.equal(result.status, 'blocked_challenge');
+        assert.equal(result.errorCode, 'BLOCKED_CHALLENGE');
+        assert.equal(requested.length, 1);
+        assert.deepEqual(result.emailList, []);
+        assert.deepEqual(result.phones, []);
+        assert.ok(Object.values(result.socialLinks).every((v) => v === null), JSON.stringify(result.socialLinks));
+        assert.ok(!JSON.stringify(result).includes('github.com/TecharoHQ'));
+        assert.equal(applyBillingGate(result).billable, false);
+    });
+
+    it('crawlDomain: real article keeps its own contacts and never returns the challenge vendor as its GitHub', async () => {
+        const result = await crawlDomain('northwind-hosting.io', {
+            verifyDnsAuth: false, checkAiReadiness: false, maxPagesPerDomain: 1,
+            fetchFn: async () => htmlResponse('https://northwind-hosting.io/', ANUBIS_ARTICLE),
+        });
+        assert.equal(result.status, 'enriched');
+        assert.ok(result.emailList.includes('sales@northwind-hosting.io'));
+        assert.equal(result.socialLinks.github, 'https://github.com/northwind-hosting');
+        assert.equal(result.socialLinks.linkedin, 'https://www.linkedin.com/company/northwind-hosting');
+        assert.equal(applyBillingGate(result).billable, true);
+    });
+
+    it('crawlDomain: an Anubis challenge on a secondary page contributes nothing', async () => {
+        const home = `<html lang="en"><head><title>Acme Freight</title></head><body><nav><a href="/contact">Contact</a></nav>
+            <h1>Acme Freight</h1><p>${'Road and rail freight across the Alps. '.repeat(40)}</p></body></html>`;
+        const result = await crawlDomain('acme-freight.ch', {
+            verifyDnsAuth: false, checkAiReadiness: false, maxPagesPerDomain: 2,
+            fetchFn: async (url) => (url.includes('/contact')
+                ? htmlResponse('https://acme-freight.ch/contact', ANUBIS)
+                : htmlResponse('https://acme-freight.ch/', home)),
+        });
+        assert.ok(Object.values(result.socialLinks).every((v) => v === null), JSON.stringify(result.socialLinks));
+        assert.notEqual(result.status, 'enriched');
+        assert.equal(applyBillingGate(result).billable, false);
+    });
+
+    it('isChallengeVendorSocial: vendor profile dropped for leads, kept for the vendor itself', () => {
+        assert.equal(isChallengeVendorSocial('https://github.com/TecharoHQ', 'local.ch'), true);
+        assert.equal(isChallengeVendorSocial('https://github.com/TecharoHQ', 'techaro.lol'), false);
+        assert.equal(isChallengeVendorSocial('https://github.com/northwind-hosting', 'northwind-hosting.io'), false);
+        assert.equal(isChallengeVendorSocial(null, 'local.ch'), false);
+    });
+
+    it('pipeline: an Anubis row is pushed once and Actor.charge() is never called for it', async () => {
+        const anubisRow = await crawlDomain('https://www.local.ch/en', {
+            verifyDnsAuth: false, checkAiReadiness: false,
+            fetchFn: async () => htmlResponse('https://www.local.ch/en', ANUBIS),
+        });
+        const charges = [];
+        const pushed = [];
+        const summary = await runEnrichmentPipeline({
+            input: parseActorInput({ domains: ['local.ch', 'good.io'] }),
+            isPayPerEvent: true,
+            getRemainingChargeable: () => 1_000,
+            enrichFn: async (raw) => (raw === 'local.ch'
+                ? { ...anubisRow, input: raw, domain: raw }
+                : { input: raw, domain: raw, status: 'enriched', emailList: ['hello@good.io'], phones: [], socialLinks: {} }),
+            chargeFn: async (opts) => {
+                charges.push(opts);
+                return { chargedCount: 1, eventChargeLimitReached: false };
+            },
+            pushDataFn: async (row) => { pushed.push(row); },
+        });
+        assert.equal(charges.length, 1);
+        assert.equal(summary.chargedCount, 1);
+        assert.equal(pushed.length, 2);
+        const local = pushed.find((r) => r.domain === 'local.ch');
+        assert.equal(local.status, 'blocked_challenge');
+        assert.ok(!JSON.stringify(local).includes('TecharoHQ'));
+        assert.deepEqual(summary.notBilledByStatus, { blocked_challenge: 1 });
+    });
+});
+
+// =============================================================================================
+// T-054: store-page copy matches the 2026-12-11 field benchmark
+// =============================================================================================
+describe('Store copy matches round-2 measurements', () => {
+    const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
+    const readJson = (p) => JSON.parse(read(p));
+
+    it('output schema is valid and registered; deploy spec is valid JSON with a <= 60 char seoTitle', () => {
+        const output = readJson('.actor/output_schema.json');
+        assert.equal(output.actorOutputSchemaVersion, 1);
+        assert.ok(Object.values(output.properties).some((p) => p.template.includes('{{links.apiDefaultDatasetUrl}}/items')));
+        assert.equal(readJson('.actor/actor.json').output, './output_schema.json');
+        const spec = readJson('docs/APIFY_DEPLOY_SPEC.json');
+        assert.ok(spec.seoTitle.length <= 60, `${spec.seoTitle.length}: ${spec.seoTitle}`);
+        assert.ok(spec.seoDescription.length <= 160, `${spec.seoDescription.length}`);
+        assert.ok(!JSON.stringify(spec.ppe_event).includes('apify-default-dataset-item'));
+        for (const p of ['.actor/input_schema.json', '.actor/dataset_schema.json']) readJson(p);
+    });
+
+    it('no contradicted claims: phone normalisation, "verified" contacts, all vendor addresses, RUN_SUMMARY on abort, GTM LinkedIn Insight', () => {
+        const files = ['README.md', '.actor/actor.json', '.actor/input_schema.json', '.actor/dataset_schema.json',
+            '.actor/output_schema.json', 'docs/APIFY_DEPLOY_SPEC.json'];
+        const copy = files.map(read).join('\n');
+        const lower = copy.toLowerCase();
+        for (const claim of [
+            'the national `(0)` is removed', 'long numbers are never truncated', 'listed once',
+            'verified b2b contacts', 'verified contacts', 'verified emails',
+            'drops vendor, platform and regulator', 'on abort, migration',
+        ]) {
+            assert.ok(!lower.includes(claim), claim);
+        }
+        const gtm = copy.split('\n').find((l) => l.includes('Tags loaded through Google Tag Manager'));
+        assert.ok(gtm && !gtm.includes('LinkedIn Insight'));
+        const spec = readJson('docs/APIFY_DEPLOY_SPEC.json');
+        for (const field of [spec.title, spec.description, spec.seoTitle, spec.seoDescription, spec.ppe_event['domain-enriched'].eventDescription]) {
+            assert.ok(!/verified/i.test(field), field);
+        }
+    });
+
+    it('honest replacements are present (Anubis, "most", isOnSiteDomain, hard-kill RUN_SUMMARY, Public Beta, canonical slugs)', () => {
+        const readme = read('README.md');
+        assert.match(readme, /Drops most vendor, platform and regulator addresses/);
+        assert.match(readme, /isOnSiteDomain: true/);
+        assert.match(readme, /Recognised bot-protection challenges \([^)]*Anubis/);
+        assert.match(readme, /After a hard kill, `RUN_SUMMARY` holds the last snapshot/);
+        assert.match(readme, /not validated or converted to E\.164/);
+        assert.match(readme, /^> \*\*Public Beta:\*\*/m);
+        assert.ok(readme.includes('https://mcp.apify.com/?actors=velagrid/b2b-contact-mx-enricher'));
+        assert.ok(readme.includes('https://github.com/velagridlabs/b2b-contact-mx-enricher'));
+        assert.match(readJson('.actor/actor.json').description, /public on-page business contacts/);
+        assert.match(readJson('docs/APIFY_DEPLOY_SPEC.json').description, /public on-page business contacts/);
     });
 });

@@ -1,15 +1,15 @@
 {
   "name": "b2b-contact-mx-enricher",
   "title": "B2B Website Contact, Tech Stack & MX/SPF/DMARC Enricher",
-  "description": "Enrich B2B domains with verified emails, phones, socials, 100 tech signatures, hiring ATS and pricing/careers/security intent signals, and live MX/SPF/DKIM/DMARC/BIMI/MTA-STS deliverability checks. Billed only for domains that return contact data; failed, blocked, parked and contact-less domains are free.",
-  "seoTitle": "B2B Contact Enricher: Emails, Tech Stack, Hiring & DKIM/DMARC",
-  "seoDescription": "Bulk B2B domain enrichment: contacts, tech stack, ATS hiring and buying-intent signals plus live MX, SPF, DKIM, DMARC, BIMI and MTA-STS checks.",
+  "description": "Enrich B2B domains with public on-page business contacts (emails, phones, socials), 100 tech signatures, hiring ATS and pricing/careers/security intent signals, and live MX/SPF/DKIM/DMARC/BIMI/MTA-STS deliverability checks. Billed only for domains that return contact data; failed domains, recognised bot challenges, parked and contact-less domains are free.",
+  "seoTitle": "B2B Contact Enricher: Emails, Tech Stack, Hiring & DMARC",
+  "seoDescription": "Bulk B2B domain enrichment: public on-page contacts, tech stack, ATS hiring and buying-intent signals plus live MX, SPF, DKIM, DMARC, BIMI and MTA-STS checks.",
   "categories": ["LEAD_GENERATION", "BUSINESS", "MCP_SERVERS"],
   "github_repo": "velagridlabs/b2b-contact-mx-enricher",
   "ppe_event": {
     "domain-enriched": {
       "eventTitle": "Domain enriched",
-      "eventDescription": "One B2B domain enriched and delivered with at least one email, phone or social profile (status enriched), regardless of pages crawled. Free (never charged): invalid, unreachable and failed domains, bot-challenge pages (blocked_challenge), parked or for-sale domains (parked_domain), hosting placeholders / coming-soon / maintenance pages (placeholder_page) and reachable sites with no contact data (no_contact_data).",
+      "eventDescription": "One B2B domain enriched and delivered with at least one email, phone or social profile (status enriched), regardless of pages crawled. Free (never charged): invalid, unreachable and failed domains, recognised bot-challenge pages incl. Anubis proof-of-work (blocked_challenge), parked or for-sale domains (parked_domain), hosting placeholders / coming-soon / maintenance pages (placeholder_page) and reachable sites with no contact data (no_contact_data).",
       "eventPriceUsd": 0.002
     }
   },

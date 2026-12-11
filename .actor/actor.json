@@ -2,7 +2,7 @@
   "actorSpecification": 1,
   "name": "b2b-contact-mx-enricher",
   "title": "B2B Website Contact, Tech Stack & MX/SPF/DMARC Enricher",
-  "description": "Enrich B2B domains with verified emails, phones, socials, 100 tech signatures (including tags injected through Google Tag Manager), hiring ATS and pricing/careers/security intent signals, and live MX/SPF/DKIM/DMARC/BIMI/MTA-STS deliverability checks. You pay $0.002 only for a domain that returns contact data; bot challenges, parked domains, placeholders, contact-less sites and failures are free.",
+  "description": "Enrich B2B domains with public on-page business contacts (emails, phones, socials), 100 tech signatures (including tags injected through Google Tag Manager), hiring ATS and pricing/careers/security intent signals, and live MX/SPF/DKIM/DMARC/BIMI/MTA-STS deliverability checks. You pay $0.002 only for a domain that returns contact data; recognised bot challenges, parked domains, placeholders, contact-less sites and failures are free.",
   "version": "1.0",
   "buildTag": "latest",
   "defaultMemoryMbytes": 1024,

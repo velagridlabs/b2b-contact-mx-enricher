@@ -10,7 +10,7 @@ import {
 } from './tech_stack.js';
 import {
     ROW_STATUS, detectJunkPage, applyBillingGate, organizationalDomain, repairGluedEmail, isPlaceholderEmail,
-    thirdPartyEmailReason, dropGluedDuplicates, isFaxContext, stripTrunkZero,
+    thirdPartyEmailReason, dropGluedDuplicates, isFaxContext, stripTrunkZero, isChallengeVendorSocial,
 } from './quality.js';
 
 const HTML_CONTENT_TYPES = ['text/html', 'application/xhtml+xml'];
@@ -866,8 +866,15 @@ function parseHtmlPage({ html, headers, url, detectTech }) {
         facebook: null,
     };
 
+    let pageOrgDomain = null;
+    try {
+        pageOrgDomain = organizationalDomain(new URL(url).hostname);
+    } catch {
+        pageOrgDomain = null;
+    }
     const considerSocial = (href) => {
         const parsed = parseSocialLink(href, url);
+        if (parsed && isChallengeVendorSocial(parsed.url, pageOrgDomain)) return;
         if (parsed && shouldReplaceSocialLink(parsed.network, socialLinks[parsed.network], parsed.url)) {
             socialLinks[parsed.network] = parsed.url;
         }
@@ -1321,15 +1328,25 @@ export async function crawlDomain(rawInput, options = {}) {
                     sameSite = false;
                 }
                 if (sameSite && !res.skippedByContentType && res.status >= 200 && res.status < 300 && res.body) {
-                    extraPageResults.push({
+                    const parsed = parseHtmlPage({
+                        html: res.body,
+                        headers: res.headers,
                         url: res.url,
-                        parsed: parseHtmlPage({
-                            html: res.body,
-                            headers: res.headers,
-                            url: res.url,
-                            detectTech,
-                        }),
+                        detectTech,
                     });
+                    // A bot challenge served on a secondary page holds the vendor's links, not the
+                    // company's contacts: skip it entirely
+                    const pageJunk = detectJunkPage({
+                        html: res.body,
+                        title: parsed.title,
+                        visibleText: parsed.visibleText,
+                        finalUrl: res.url,
+                        inputDomain: domain,
+                        internalLinkCount: parsed.internalLinkCount,
+                    });
+                    if (pageJunk?.status !== ROW_STATUS.BLOCKED_CHALLENGE) {
+                        extraPageResults.push({ url: res.url, parsed });
+                    }
                 }
             } catch {
                 // Non-fatal: secondary page failed or timed out; continue with collected data
@@ -1389,6 +1406,10 @@ export async function crawlDomain(rawInput, options = {}) {
 
     // Addresses of vendors, processors and regulators (privacy-policy boilerplate) are not the lead's
     const siteOrgDomain = organizationalDomain(domain) ?? domain;
+    // A bot-challenge vendor's profile (Anubis footer -> github.com/TecharoHQ) is never the lead's
+    for (const [network, link] of Object.entries(socialLinks)) {
+        if (isChallengeVendorSocial(link, siteOrgDomain)) socialLinks[network] = null;
+    }
     const keptEmails = dropGluedDuplicates([...emailSourceMap.keys()])
         .filter((email) => !thirdPartyEmailReason(email, { siteOrgDomain, sourceUrls: emailPages.get(email) ?? [] }));
     const rawEmailEntries = keptEmails.slice(0, MAX_EMAILS_PER_DOMAIN).map((email) => ({
